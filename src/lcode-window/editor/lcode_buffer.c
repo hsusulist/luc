@@ -87,12 +87,45 @@ static size_t ed_byte_at(char *b,size_t len,size_t dc){
     return k;
 }
 
+/* Multi-line text (paste): split on \n, drop \r, keep the tail of the line after it */
+static void ed_insert_text_lines(Editor *e,const char *s,size_t m){
+    EdLine *l=&e->ln[e->cy];
+    size_t tl=l->len-e->cx, i=0, y=e->cy;
+    char *tail=(char*)lmalloc(tl+1);
+    memcpy(tail,l->b+e->cx,tl); tail[tl]=0;
+    l->len=e->cx; l->b[l->len]=0;
+    for(;;){
+        size_t j=i, seg;
+        while(j<m&&s[j]!='\n'&&s[j]!='\r') j++;
+        seg=j-i;
+        l=&e->ln[y];
+        ed_line_reserve(l,seg);
+        memcpy(l->b+l->len,s+i,seg); l->len+=seg; l->b[l->len]=0;
+        if(j>=m) break;
+        if(s[j]=='\r'&&j+1<m&&s[j+1]=='\n') j++;
+        i=j+1;
+        ed_ins_line(e,++y);
+    }
+    e->cy=y; e->cx=l->len;
+    ed_line_reserve(l,tl);
+    memcpy(l->b+l->len,tail,tl); l->len+=tl; l->b[l->len]=0;
+    free(tail);
+}
+
 static void ed_insert_bytes(Editor *e,const char *s,size_t m){
+    int multi;
     ed_clamp(e);
     if(e->is_binary){ snprintf(e->status,sizeof e->status,"binary file is read-only"); return; }
-    ed_undo_push(e,m<=4?1:0);
+    multi=m&&(memchr(s,'\n',m)!=NULL||memchr(s,'\r',m)!=NULL);
+    ed_undo_push(e,(m<=4&&!multi)?1:0);
     if(e->sel_on) ed_sel_delete(e);
+    e->sel_on=0;
     if(m==0) return;
+    if(multi){
+        ed_insert_text_lines(e,s,m);
+        e->dirty=1; ed_note_edit(e); e->diag_pending=1; e->recovery_pending=1; e->status[0]=0;
+        return;
+    }
     { EdLine *l=&e->ln[e->cy];
       ed_line_reserve(l,m);
       memmove(l->b+e->cx+m,l->b+e->cx,l->len-e->cx+1);
@@ -100,11 +133,83 @@ static void ed_insert_bytes(Editor *e,const char *s,size_t m){
       l->len+=m; e->cx+=m; e->dirty=1; ed_note_edit(e); e->diag_pending=1; e->recovery_pending=1; e->status[0]=0; }
 }
 
+/* Paste a block of text the way it was meant, not the way typing would treat it:
+   no auto-close, no auto 'end', no stacked indentation. Lines keep their shape
+   relative to each other and line up with the line the cursor is on. */
+static size_t ed_ws_cols(const char *s,size_t n,size_t *bytes){
+    size_t i=0,c=0;
+    while(i<n&&(s[i]==' '||s[i]=='\t')){ c=s[i]=='\t'?(c/4+1)*4:c+1; i++; }
+    if(bytes) *bytes=i;
+    return c;
+}
+static void ed_paste_text(Editor *e,const char *s,size_t m){
+    EdLine *l;
+    size_t nl=0,i,k,o=0,cap,minind=(size_t)-1,baseLen,cx;
+    size_t *st,*ln;
+    char *out,*base;
+    int preblank=1;
+    if(!m) return;
+    if(!memchr(s,'\n',m)&&!memchr(s,'\r',m)){ ed_insert_bytes(e,s,m); return; }
+    ed_clamp(e);
+    if(e->is_binary){ snprintf(e->status,sizeof e->status,"binary file is read-only"); return; }
+    ed_undo_push(e,0);
+    if(e->sel_on) ed_sel_delete(e);
+    e->sel_on=0;
+    ed_clamp(e);
+    /* split: \r\n, \r and \n all end a line */
+    for(i=0;i<m;i++) if(s[i]=='\n'||(s[i]=='\r'&&!(i+1<m&&s[i+1]=='\n'))) nl++;
+    st=(size_t*)lmalloc(sizeof(size_t)*(nl+1)); ln=(size_t*)lmalloc(sizeof(size_t)*(nl+1));
+    { size_t a=0,j=0;
+      for(i=0;i<=m;i++){
+          if(i==m||s[i]=='\n'||s[i]=='\r'){
+              st[j]=a; ln[j]=i-a; j++;
+              if(i<m&&s[i]=='\r'&&i+1<m&&s[i+1]=='\n') i++;
+              a=i+1;
+              if(j>nl) break;
+          }
+      } }
+    l=&e->ln[e->cy]; cx=e->cx;
+    for(i=0;i<cx;i++) if(l->b[i]!=' '&&l->b[i]!='\t'){ preblank=0; break; }
+    /* where the pasted lines start: the cursor column when it sits in the
+       indentation, otherwise the indentation of the cursor's line */
+    if(preblank) baseLen=cx; else ed_ws_cols(l->b,l->len,&baseLen);
+    base=(char*)lmalloc(baseLen+1); memcpy(base,l->b,baseLen); base[baseLen]=0;
+    /* the block's own left edge (first line only counts when it starts a line here) */
+    for(k=preblank?0:1;k<=nl;k++){
+        size_t wb,c=ed_ws_cols(s+st[k],ln[k],&wb);
+        if(wb==ln[k]) continue;                 /* blank line */
+        if(c<minind) minind=c;
+    }
+    if(minind==(size_t)-1) minind=0;
+    cap=m+(nl+1)*(baseLen+8)+16;
+    out=(char*)lmalloc(cap);
+    for(k=0;k<=nl;k++){
+        size_t wb,c=ed_ws_cols(s+st[k],ln[k],&wb),rel,need;
+        const char *t=s+st[k]+wb; size_t tn=ln[k]-wb;
+        if(k>0) out[o++]='\n';
+        if(k==0&&!preblank){ memcpy(out+o,s+st[k],ln[k]); o+=ln[k]; continue; }
+        if(tn==0){                              /* blank line: no stray spaces */
+            if(k==nl){ memcpy(out+o,base,baseLen); o+=baseLen; }   /* text after the paste lines up */
+            continue;
+        }
+        rel=c>minind?c-minind:0;
+        need=o+baseLen+rel+tn+2;
+        if(need>cap){ cap=need*2; out=(char*)lrealloc(out,cap); }
+        if(k>0){ memcpy(out+o,base,baseLen); o+=baseLen; }
+        memset(out+o,' ',rel); o+=rel;
+        memcpy(out+o,t,tn); o+=tn;
+    }
+    ed_insert_text_lines(e,out,o);
+    e->dirty=1; ed_note_edit(e); e->diag_pending=1; e->recovery_pending=1; e->status[0]=0;
+    free(out); free(base); free(st); free(ln);
+}
+
 static void ed_backspace(Editor *e){
     ed_clamp(e);
     if(e->is_binary){ snprintf(e->status,sizeof e->status,"binary file is read-only"); return; }
     ed_undo_push(e,1);
-    if(e->sel_on){ ed_sel_delete(e); return; }
+    if(!ed_sel_empty(e)){ ed_sel_delete(e); return; }
+    e->sel_on=0;
     if(e->cx>0){
         size_t from=e->cx; ed_move_left(e);
         { EdLine *l=&e->ln[e->cy]; size_t cnt=from-e->cx;
@@ -199,6 +304,7 @@ static void ed_sel_delete(Editor *e){
     if(e->clip) ed_sys_copy(e->clip,e->cliplen);
 }
 
+#if defined(_WIN32)
 /* Windows clipboard (UTF-8); lets ^C/^V cross into other apps */
 static int ed_sys_copy(const char *s,size_t len){
     int wlen;
@@ -235,6 +341,16 @@ static char *ed_sys_paste(size_t *outlen){
     *outlen=(size_t)(n-1);
     return s;
 }
+#else
+/* System clipboard (UTF-8): wl-copy / xclip / xsel, else the terminal (OSC 52) */
+static int ed_sys_copy(const char *s,size_t len){
+    if(len==0||len>0x7FFFFF00) return 0;
+    return lc_clip_copy(s,len);
+}
+static char *ed_sys_paste(size_t *outlen){
+    return lc_clip_paste(outlen);
+}
+#endif
 static int ed_clip_has_text(Editor *e){
     size_t n=0;
     char *s=ed_sys_paste(&n);
@@ -242,18 +358,65 @@ static int ed_clip_has_text(Editor *e){
     return e->clip&&e->cliplen>0;
 }
 
-/* Undo/redo: whole-buffer snapshots, typing coalesced by time */
+/* Undo/redo: buffer snapshots (older ones delta-compressed), typing coalesced by time */
 static void ed_undo_ser(Editor *e,EdUndo *u){
     size_t total=0, k;
     char *p;
     for(k=0;k<e->n;k++) total+=e->ln[k].len+1;
     p=(char*)lmalloc(total+1);
+    memset(u,0,sizeof *u);
     u->data=p; u->len=total;
     for(k=0;k<e->n;k++){
-        memcpy(p,e->ln[k].b,e->ln[k].len); p+=e->ln[k].len; *p++='\n';
+        if(e->ln[k].len) memcpy(p,e->ln[k].b,e->ln[k].len);
+        p+=e->ln[k].len; *p++='\n';
     }
     *p=0;
     u->cy=e->cy; u->cx=e->cx; u->top=e->top; u->dirty=e->dirty;
+}
+/* Store a full step `old` as a delta against the full step `base` above it */
+static void ed_undo_deltify(EdUndo *old,const EdUndo *base){
+    size_t pre=0, suf=0, max=old->len<base->len?old->len:base->len, mid;
+    char *m;
+    if(old->delta||base->delta) return;
+    while(pre<max&&old->data[pre]==base->data[pre]) pre++;
+    while(suf<max-pre&&old->data[old->len-1-suf]==base->data[base->len-1-suf]) suf++;
+    mid=old->len-pre-suf;
+    m=(char*)lmalloc(mid+1);
+    if(mid) memcpy(m,old->data+pre,mid);
+    m[mid]=0;
+    free(old->data);
+    old->data=m; old->len=mid; old->pre=pre; old->suf=suf; old->base_len=base->len; old->delta=1;
+}
+/* Turn a delta step back into a full one, using the full step that was above it */
+static void ed_undo_expand(EdUndo *u,const EdUndo *base){
+    size_t total; char *d;
+    if(!u->delta) return;
+    total=u->pre+u->len+u->suf;
+    d=(char*)lmalloc(total+1);
+    memcpy(d,base->data,u->pre);
+    if(u->len) memcpy(d+u->pre,u->data,u->len);
+    memcpy(d+u->pre+u->len,base->data+base->len-u->suf,u->suf);
+    d[total]=0;
+    free(u->data);
+    u->data=d; u->len=total; u->delta=0;
+}
+static void ed_ustack_push(EdUndo **st,int *n,int *cap,EdUndo u){
+    if(*n>=ED_UNDOMAX){   /* oldest step goes; nothing is stored relative to it */
+        free((*st)[0].data);
+        memmove(&(*st)[0],&(*st)[1],sizeof(EdUndo)*(size_t)(ED_UNDOMAX-1));
+        *n=ED_UNDOMAX-1;
+    }
+    if(*n==*cap){
+        *cap=*cap?*cap*2:16;
+        *st=(EdUndo*)lrealloc(*st,sizeof(EdUndo)*(size_t)*cap);
+    }
+    if(*n>0) ed_undo_deltify(&(*st)[*n-1],&u);
+    (*st)[(*n)++]=u;
+}
+static EdUndo ed_ustack_pop(EdUndo *st,int *n){
+    EdUndo top=st[--(*n)];
+    if(*n>0) ed_undo_expand(&st[*n-1],&top);
+    return top;
 }
 static void ed_undo_clear(Editor *e){
     int i;
@@ -263,26 +426,22 @@ static void ed_undo_clear(Editor *e){
     e->un=e->rn=NULL; e->un_n=e->un_cap=e->rn_n=e->rn_cap=0;
     e->un_last_op=-1; e->un_last_time=0;
 }
+static void ed_hl_touch(Editor *e,size_t line);   /* syntax-state cache, lcode_render.c */
 /* Snapshot before a mutation; op=1 typing-like (coalesced), op=0 always */
 static void ed_undo_push(Editor *e,int op){
     EdUndo u;
     double now=luc_now();
     ed_clamp(e);
+    { size_t lo=e->cy;   /* every edit starts at the cursor, the selection, or the line above */
+      if(e->sel_on&&e->sel_ay<lo) lo=e->sel_ay;
+      ed_hl_touch(e,lo>0?lo-1:0); }
     if(op==1&&e->un_last_op==1&&now-e->un_last_time<1.5) return;
     ed_undo_ser(e,&u);
-    if(e->un_n>=ED_UNDOMAX){
-        free(e->un[0].data);
-        memmove(&e->un[0],&e->un[1],sizeof(EdUndo)*(ED_UNDOMAX-1));
-        e->un_n=ED_UNDOMAX-1;
-    }
-    if(e->un_n==e->un_cap){
-        e->un_cap=e->un_cap?e->un_cap*2:16;
-        e->un=(EdUndo*)lrealloc(e->un,sizeof(EdUndo)*(size_t)e->un_cap);
-    }
-    e->un[e->un_n++]=u;
+    ed_ustack_push(&e->un,&e->un_n,&e->un_cap,u);
     { int i; for(i=0;i<e->rn_n;i++) free(e->rn[i].data); e->rn_n=0; }
     e->un_last_op=op; e->un_last_time=now;
 }
+static void ed_hl_reset(Editor *e);
 static void ed_undo_apply(Editor *e,EdUndo *u){
     size_t k, n=1, at=0;
     for(k=0;k<e->n;k++) free(e->ln[k].b);
@@ -291,7 +450,7 @@ static void ed_undo_apply(Editor *e,EdUndo *u){
     if(n>0&&u->len>0&&u->data[u->len-1]=='\n') n--;   /* drop trailing empty */
     if(n==0) n=1;
     e->ln=(EdLine*)lmalloc(sizeof(EdLine)*n); e->cap=n;
-    for(k=0;k<n;k++){ e->ln[k].b=NULL; e->ln[k].len=0; e->ln[k].cap=0; }
+    for(k=0;k<n;k++){ e->ln[k].b=NULL; e->ln[k].len=0; e->ln[k].cap=0; e->ln[k].fold=0; }
     e->n=n;
     for(k=0;k<n;k++){
         size_t j=at;
@@ -305,37 +464,25 @@ static void ed_undo_apply(Editor *e,EdUndo *u){
     e->cy=u->cy; e->cx=u->cx; e->top=u->top; e->dirty=u->dirty;
     e->sel_on=0; e->status[0]=0;
     e->diag_pending=1; e->recovery_pending=1;
+    ed_hl_reset(e);
     ed_clamp(e);
     ed_note_edit(e);
 }
 static void ed_undo(Editor *e){
-    EdUndo cur;
+    EdUndo cur, u;
     if(!e->un_n){ snprintf(e->status,sizeof e->status,"nothing to undo"); return; }
+    u=ed_ustack_pop(e->un,&e->un_n);
     ed_undo_ser(e,&cur);
-    if(e->rn_n==e->rn_cap){
-        e->rn_cap=e->rn_cap?e->rn_cap*2:16;
-        e->rn=(EdUndo*)lrealloc(e->rn,sizeof(EdUndo)*(size_t)e->rn_cap);
-    }
-    e->rn[e->rn_n++]=cur;
-    { EdUndo u=e->un[--e->un_n];
-      ed_undo_apply(e,&u); free(u.data); }
+    ed_ustack_push(&e->rn,&e->rn_n,&e->rn_cap,cur);
+    ed_undo_apply(e,&u); free(u.data);
     e->un_last_op=-1;
 }
 static void ed_redo(Editor *e){
     EdUndo cur, u;
     if(!e->rn_n){ snprintf(e->status,sizeof e->status,"nothing to redo"); return; }
+    u=ed_ustack_pop(e->rn,&e->rn_n);
     ed_undo_ser(e,&cur);
-    if(e->un_n>=ED_UNDOMAX){
-        free(e->un[0].data);
-        memmove(&e->un[0],&e->un[1],sizeof(EdUndo)*(ED_UNDOMAX-1));
-        e->un_n=ED_UNDOMAX-1;
-    }
-    if(e->un_n==e->un_cap){
-        e->un_cap=e->un_cap?e->un_cap*2:16;
-        e->un=(EdUndo*)lrealloc(e->un,sizeof(EdUndo)*(size_t)e->un_cap);
-    }
-    e->un[e->un_n++]=cur;
-    u=e->rn[--e->rn_n];
+    ed_ustack_push(&e->un,&e->un_n,&e->un_cap,cur);
     ed_undo_apply(e,&u); free(u.data);
     e->un_last_op=-1;
 }
@@ -384,20 +531,36 @@ static char *ed_snapshot(EdLine *ln,size_t n,size_t *outlen){
     *outlen=total;
     return data;
 }
+/* mtime + size of a file on disk; 0 when missing */
+static int ed_disk_stamp(const char *path,long long *mt,long long *sz){
+    struct stat st;
+    if(!path[0]||stat(path,&st)!=0){ *mt=*sz=-1; return 0; }
+    *mt=(long long)st.st_mtime; *sz=(long long)st.st_size;
+    return 1;
+}
 static void ed_saved_set(Editor *e){
     char *data; size_t len=0;
     data=ed_snapshot(e->ln,e->n,&len);
     free(e->saved); e->saved=data; e->saved_len=len; e->dirty=0;
+    ed_disk_stamp(e->path,&e->disk_mt,&e->disk_sz); e->disk_warned=0;
 }
+/* Same bytes as the saved snapshot? Compared line by line in place: no copy, and it
+   stops at the first difference (usually the line just edited). */
 static void ed_refresh_dirty(Editor *e){
-    char *data; size_t len=0;
+    size_t i,total=0,at=0;
     if(!e->saved){ e->dirty=1; return; }
-    data=ed_snapshot(e->ln,e->n,&len);
-    e->dirty=len!=e->saved_len||memcmp(data,e->saved,len)!=0;
-    free(data);
+    for(i=0;i<e->n;i++) total+=e->ln[i].len+1;
+    if(total!=e->saved_len){ e->dirty=1; return; }
+    for(i=0;i<e->n;i++){
+        size_t L=e->ln[i].len;
+        if((L&&memcmp(e->saved+at,e->ln[i].b,L)!=0)||e->saved[at+L]!='\n'){ e->dirty=1; return; }
+        at+=L+1;
+    }
+    e->dirty=0;
 }
 static void ed_note_edit(Editor *e){
     e->last_edit_tick=GetTickCount();
+    ed_hl_touch(e,e->cy>0?e->cy-1:0);
     ed_refresh_dirty(e);
 }
 
@@ -431,6 +594,7 @@ static void ed_stash_current(Editor *e){
     s->ln=e->ln; s->n=e->n; s->cap=e->cap; s->cx=e->cx; s->cy=e->cy; s->top=e->top;
     s->dirty=e->dirty; s->is_binary=e->is_binary;
     s->saved=e->saved; s->saved_len=e->saved_len;
+    s->disk_mt=e->disk_mt; s->disk_sz=e->disk_sz;
     snprintf(s->path,sizeof s->path,"%s",e->path);
     e->ln=NULL; e->n=0; e->cap=0; e->cx=0; e->cy=0; e->top=0; e->dleft=0; e->dirty=0;
     e->saved=NULL; e->saved_len=0;
@@ -441,10 +605,12 @@ static void ed_stash_current(Editor *e){
 static int ed_unstash(Editor *e,const char *path){
     size_t i;
     for(i=0;i<e->nstash;i++) if(!strcmp(e->stash[i].path,path)){
+        ed_hl_reset(e);
         e->ln=e->stash[i].ln; e->n=e->stash[i].n; e->cap=e->stash[i].cap;
         e->cx=e->stash[i].cx; e->cy=e->stash[i].cy; e->top=e->stash[i].top;
         e->dirty=e->stash[i].dirty; e->is_binary=e->stash[i].is_binary;
         e->saved=e->stash[i].saved; e->saved_len=e->stash[i].saved_len;
+        e->disk_mt=e->stash[i].disk_mt; e->disk_sz=e->stash[i].disk_sz; e->disk_warned=0;
         snprintf(e->path,sizeof e->path,"%s",path);
         memmove(&e->stash[i],&e->stash[i+1],(e->nstash-i-1)*sizeof(EdStash));
         e->nstash--;
@@ -474,10 +640,10 @@ static int ed_recovery_path(char *out,size_t cap){
     char root[1024],dir[1100]; DWORD n;
     n=GetEnvironmentVariableA("LOCALAPPDATA",root,sizeof root);
     if(!n||n>=sizeof root||!root[0]) return 0;
-    if(snprintf(dir,sizeof dir,"%s\\LUC",root)>=(int)sizeof dir||
-       snprintf(out,cap,"%s\\LCode\\recovery.bin",dir)>=(int)cap) return 0;
+    if(snprintf(dir,sizeof dir,"%s" ED_S "LUC",root)>=(int)sizeof dir||
+       snprintf(out,cap,"%s" ED_S "LCode" ED_S "recovery.bin",dir)>=(int)cap) return 0;
     if(!CreateDirectoryA(dir,NULL)&&GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
-    if(snprintf(dir,sizeof dir,"%s\\LCode",root)>=(int)sizeof dir) return 0;
+    if(snprintf(dir,sizeof dir,"%s" ED_S "LCode",root)>=(int)sizeof dir) return 0;
     if(!CreateDirectoryA(dir,NULL)&&GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
     return 1;
 }
@@ -561,6 +727,7 @@ static int ed_recovery_read(FILE *f,EdStash *s){
 }
 static void ed_recovery_set_current(Editor *e,EdStash *s){
     size_t i; int same_path=e->path[0]&&!_stricmp(e->path,s->path);
+    ed_hl_reset(e);
     for(i=0;i<e->n;i++) free(e->ln[i].b);
     free(e->ln);
     e->ln=s->ln; e->n=s->n; e->cap=s->cap;
@@ -669,6 +836,7 @@ static void ed_rename_paths(Editor *e,const char *oldp,const char *newp){
 static void ed_load(Editor *e){
     int len=0;
     char *src=read_file(e->path,&len);
+    ed_hl_reset(e);
     e->n=0; e->cap=0; e->ln=NULL; e->is_binary=0;
     if(!src){ ed_ins_line(e,0); snprintf(e->status,sizeof e->status,"new file '%s'",e->path); return; }
     { int i;
@@ -722,5 +890,41 @@ static void ed_free(Editor *e){
     ed_undo_clear(e);
     for(i=0;i<e->nstash;i++){ size_t k; for(k=0;k<e->stash[i].n;k++) free(e->stash[i].ln[k].b); free(e->stash[i].ln); free(e->stash[i].saved); }
     free(e->stash); e->stash=NULL; e->nstash=0; e->scap=0;
+    free(e->hls); e->hls=NULL; e->hls_cap=e->hls_valid=0;
+    free(e->logs); e->logs=NULL; e->logn=0;
 }
 
+
+/* Reload the open file from disk, keeping the cursor and scroll position */
+static void ed_reload_disk(Editor *e){
+    size_t cy=e->cy, cx=e->cx, top=e->top, i;
+    if(!e->path[0]) return;
+    ed_undo_push(e,0);   /* Ctrl+Z brings the editor's version back */
+    for(i=0;i<e->n;i++) free(e->ln[i].b);
+    free(e->ln); e->ln=NULL; e->n=e->cap=0;
+    ed_load(e);
+    ed_saved_set(e);
+    e->cy=cy; e->cx=cx; e->top=top; e->sel_on=0;
+    ed_clamp(e);
+    e->diag_pending=1; e->recovery_pending=1;
+}
+/* Idle check (every ~1.5 s): was the open file changed by git, a formatter, another editor? */
+static int ed_disk_watch(Editor *e){
+    long long mt, sz;
+    DWORD now=GetTickCount();
+    if(!e->path[0]||e->is_binary||now-e->watch_tick<1500) return 0;
+    e->watch_tick=now;
+    if(!ed_disk_stamp(e->path,&mt,&sz)) return 0;          /* deleted/renamed: leave the buffer */
+    if(mt==e->disk_mt&&sz==e->disk_sz) return 0;
+    if(!e->dirty){
+        ed_reload_disk(e);
+        snprintf(e->status,sizeof e->status,"reloaded: the file changed on disk");
+        return 1;
+    }
+    if(!e->disk_warned){
+        e->disk_warned=1;
+        snprintf(e->status,sizeof e->status,"file changed on disk - :reload loads it (Ctrl+Z undoes), Ctrl+S keeps yours");
+        return 1;
+    }
+    return 0;
+}

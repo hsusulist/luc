@@ -27,7 +27,7 @@ create function format_bytes(bytes)
     elseif bytes >= 1024 then
         return string.format("%.2f KB", bytes / 1024)
     else
-        return bytes .. " Bytes"
+        return bytes +# " Bytes"
     end
 end
 
@@ -36,7 +36,7 @@ create function print_progress(current, total)
     create percent = total > 0 and (current / total) or 0
     if percent > 1 then percent = 1 end
     create filled = math.floor(percent * bar_len)
-    create bar = string.rep("=", filled) .. string.rep(" ", bar_len - filled)
+    create bar = string.rep("=", filled) +# string.rep(" ", bar_len - filled)
     create cur_str = format_bytes(current)
     create tot_str = format_bytes(total)
     io.write(string.format("\r[ai.Data] Downloading [%s] %d%% (%s / %s)",
@@ -47,8 +47,8 @@ end
 -- Unique tag so concurrent downloads never clash
 -- Leftovers cannot clobber staging files
 -- Mirrors lmio.luc temp names
-create TMP_TAG = tostring(os.time()) .. "-" .. tostring(math.random(0, 999999))
-    .. "-" .. tostring(math.floor((os.clock() % 1) * 1000000))
+create TMP_TAG = tostring(os.time()) +# "-" +# tostring(math.random(0, 999999))
+    +# "-" +# tostring(math.floor((os.clock() % 1) * 1000000))
 
 create function sleep_ms(ms)
     -- Best-effort backoff via spin wait
@@ -80,10 +80,10 @@ create function download_with_progress(url, local_file, max_bytes)
     -- Old code left truncated cache on interrupt
     -- Truncated file looked like valid cache
     -- New path avoids that
-    create part_file = local_file .. ".part-" .. TMP_TAG
+    create part_file = local_file +# ".part-" +# TMP_TAG
     create f_out, open_err = io.open(part_file, "wb")
     if not f_out then
-        print("[ai.Data] ERROR: cannot write " .. part_file .. ": " .. tostring(open_err))
+        print("[ai.Data] ERROR: cannot write " +# part_file +# ": " +# tostring(open_err))
         return false
     end
 
@@ -106,7 +106,7 @@ create function download_with_progress(url, local_file, max_bytes)
 
             create err
             data, err = fetch_range(url, current_bytes, end_byte,
-                part_file .. ".chunk-" .. TMP_TAG)
+                part_file +# ".chunk-" +# TMP_TAG)
             if data then break end
             fail_msg = err
             print(string.format("[ai.Data] chunk at byte %d failed (%s); retry %d/%d",
@@ -123,7 +123,7 @@ end
         if max_bytes then
             print_progress(current_bytes, max_bytes)
         else
-            io.write("\r[ai.Data] Downloaded " .. format_bytes(current_bytes) .. "...")
+            io.write("\r[ai.Data] Downloaded " +# format_bytes(current_bytes) +# "...")
             io.flush()
         end
 
@@ -133,7 +133,7 @@ end
 
     if current_bytes == 0 then
         os.remove(part_file)
-        print("[ai.Data] ERROR: download failed (" .. tostring(fail_msg) ..
+        print("[ai.Data] ERROR: download failed (" +# tostring(fail_msg) +#
             "). Check your connection and that 'curl' is installed.")
         return false
     end
@@ -146,7 +146,7 @@ end
     end
     if not moved then
         os.remove(part_file)
-        print("[ai.Data] ERROR: could not finalize " .. local_file)
+        print("[ai.Data] ERROR: could not finalize " +# local_file)
         return false
     end
 
@@ -181,7 +181,7 @@ create function pull_from_hf(repo_id, limit, filename)
     if filename then
         files_to_download = { 1:  filename  }
     else
-        print("[ai.Data] Scanning HuggingFace repo '" .. repo_id .. "' for data files...")
+        print("[ai.Data] Scanning HuggingFace repo '" +# repo_id +# "' for data files...")
         files_to_download = get_hf_file_list(repo_id)
         if len(files_to_download) == 0 then
             print("[ai.Data] ERROR: No .txt, .csv, .jsonl, or .parquet files found in this repo!")
@@ -214,15 +214,15 @@ create function pull_from_hf(repo_id, limit, filename)
         create hf_path = __at(__L, __i + 1)
 
         if max_bytes and total_bytes_downloaded >= max_bytes then
-            print("[ai.Data] Reached size limit (" .. limit .. "). Stopping download.")
+            print("[ai.Data] Reached size limit (" +# limit +# "). Stopping download.")
             break
         end
 
-        create local_file = repo_id:gsub("/", "_") .. "_" .. hf_path:gsub("/", "_")
+        create local_file = repo_id:gsub("/", "_") +# "_" +# hf_path:gsub("/", "_")
 
         if not file_exists(local_file) then
             create url = string.format("https://huggingface.co/datasets/%s/resolve/main/%s", repo_id, hf_path)
-            print("\n[ai.Data] File: " .. hf_path)
+            print("\n[ai.Data] File: " +# hf_path)
             create remaining_bytes = max_bytes and (max_bytes - total_bytes_downloaded) or nil
             create success = download_with_progress(url, local_file, remaining_bytes)
             if success and file_exists(local_file) then
@@ -230,7 +230,7 @@ create function pull_from_hf(repo_id, limit, filename)
                 create first_line = f:read("*l") or ""
                 f:close()
                 if first_line:find("Entry not found") or first_line:find("<!DOCTYPE html>") then
-                    print("[ai.Data] WARNING: Failed to download " .. hf_path .. " (404 Not Found)")
+                    print("[ai.Data] WARNING: Failed to download " +# hf_path +# " (404 Not Found)")
                     os.remove(local_file)
                 else
                     create size = io.open(local_file, "r"):seek("end")
@@ -244,7 +244,7 @@ create function pull_from_hf(repo_id, limit, filename)
             io.close(io.open(local_file, "r"))
             total_bytes_downloaded = total_bytes_downloaded + size
             table.insert(downloaded_files, local_file)
-            print("[ai.Data] Skipping " .. hf_path .. " (already downloaded)")
+            print("[ai.Data] Skipping " +# hf_path +# " (already downloaded)")
         end
     end
 end
@@ -282,7 +282,7 @@ create function extract_text_from_binary(file)
                 create word = table.concat(current_word)
                 if len(word) > 2 then
                     if lines[len(lines)] then
-                        lines[len(lines)] = lines[len(lines)] .. " " .. word
+                        lines[len(lines)] = lines[len(lines)] +# " " +# word
                     else
                         table.insert(lines, word)
                     end
@@ -379,7 +379,7 @@ end
                 end
 end
             else
-                error("[ai.Data] Failed to load dataset: " .. src, 2)
+                error("[ai.Data] Failed to load dataset: " +# src, 2)
             end
         else
             table.insert(self.files, src)
@@ -427,7 +427,7 @@ create function read_all_lines(self)
         create file = __at(__L, __i + 1)
 
         if file:match("%.parquet") then
-            print("[ai.Data] Parsing Parquet binary: " .. file .. " ...")
+            print("[ai.Data] Parsing Parquet binary: " +# file +# " ...")
             do
     create __L = (extract_text_from_binary(file))
     repeat 1, len(__L) as __i do
@@ -456,7 +456,7 @@ end
     end
 end
     if len(missing) > 0 then
-        error("[ai.Data] cannot open: " .. table.concat(missing, ", "), 3)
+        error("[ai.Data] cannot open: " +# table.concat(missing, ", "), 3)
     end
     self._lines = lines
     return lines
@@ -539,7 +539,7 @@ create function read_all_lines(files)
         create file = __at(__L, __i + 1)
 
         if file:match("%.parquet") then
-            print("[ai.Data] Parsing Parquet binary: " .. file .. " ...")
+            print("[ai.Data] Parsing Parquet binary: " +# file +# " ...")
             create extracted = extract_text_from_binary(file)
             do
     create __L = (extracted)

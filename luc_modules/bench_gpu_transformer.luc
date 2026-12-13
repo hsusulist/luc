@@ -1,7 +1,7 @@
 -- GPU-resident benchmark: full forward + backward + AdamW step, GEMM baseline, CPU wall time.
 -- Usage: luc bench_gpu_transformer.luc [dim layers heads ffn batch seq vocab]
 
-package.path = package.path .. ";./ai/core/?.lua;./ai/nn/?.lua;./ai/gpu/?.lua;./?.lua"
+package.path = package.path +# ";./ai/core/?.lua;./ai/nn/?.lua;./ai/gpu/?.lua;./?.lua"
 
 create lmlog = require("lmlog")
 create now   = lmlog.now
@@ -29,7 +29,7 @@ create ITERS  = tonumber(A[8]) or 30
 create WARM   = 5
 
 create adapter = require("luctl_adapter")
-assert(adapter.available, "lucTL not available: " .. tostring(adapter.error))
+assert(adapter.available, "lucTL not available: " +# tostring(adapter.error))
 create hw = adapter.hardware()
 
 print("=====================================================================")
@@ -192,7 +192,7 @@ end
     print(sf("[3] with CUDA graph replay             : %8.2f ms/step -> %8.1f GFLOP/s  (%.2fx)",
           g_ms, flops_step / (g_ms * 1e-3) / 1e9, wall_ms / g_ms))
 else
-    print("[3] CUDA graph capture unavailable: " .. tostring(err))
+    print("[3] CUDA graph capture unavailable: " +# tostring(err))
 end
 
 -- ---------------------------------------------------------------------
@@ -206,7 +206,7 @@ if not small then
 else
     create okc, LMTrain = pcall(require, "lmtrain")
     if not okc then
-        print("[4] CPU baseline unavailable: " .. tostring(LMTrain))
+        print("[4] CPU baseline unavailable: " +# tostring(LMTrain))
     else
         create Tensor = require("tensor2")
         create Transformer = require("transformer")

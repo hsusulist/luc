@@ -44,7 +44,7 @@ create RESERVED = { "new":  true, "run":  true, "config":  true, "bar":  true, "
 --- auto handled in new()
 create LMTRAIN_PRESETS = { "tiny":  { "dim":  32, "layers":  1, "heads":  2, "ffn":  64, "max_seq":  64  }, "small":  { "dim":  64, "layers":  2, "heads":  4, "ffn":  128, "max_seq":  128  }, "base":  { "dim":  128, "layers":  4, "heads":  8, "ffn":  256, "max_seq":  256  }, "medium":  { "dim":  256, "layers":  6, "heads":  8, "ffn":  512, "max_seq":  384  } }
 
-create ALIASES = { "e":  "epochs", "epoch":  "epochs", "epochs":  "epochs", "n":  "epochs", "iters":  "epochs", "steps":  "epochs", "lr":  "lr", "rate":  "lr", "learning_rate":  "lr", "lr_min":  "lr_min", "min_lr":  "lr_min", "warmup":  "warmup", "warmup_frac":  "warmup", "sched":  "sched", "schedule":  "sched", "lr_decay":  "sched", "opt":  "optimizer", "optimizer":  "optimizer", "optim":  "optimizer", "wd":  "weight_decay", "weight_decay":  "weight_decay", "decay":  "weight_decay", "beta1":  "beta1", "beta2":  "beta2", "momentum":  "momentum", "v":  "vocab", "vocab":  "vocab", "vocab_size":  "vocab", "d":  "dim", "dim":  "dim", "width":  "dim", "model_dim":  "dim", "l":  "layers", "layers":  "layers", "depth":  "layers", "nlayers":  "layers", "h":  "heads", "heads":  "heads", "nheads":  "heads", "f":  "ffn", "ffn":  "ffn", "ff":  "ffn", "hidden":  "ffn", "data":  "data", "tokens":  "data", "seq":  "data", "sequences":  "data", "tokenizer":  "tokenizer", "tok":  "tokenizer", "bar":  "bar_style", "style":  "bar_style", "bar_style":  "bar_style", "bar_len":  "bar_len", "width_bar":  "bar_len", "log":  "log", "on_epoch":  "log", "callback":  "log", "every":  "every", "log_every":  "every", "stop":  "stop_loss", "stop_loss":  "stop_loss", "target_loss":  "stop_loss", "stop_when":  "stop_when", ("until"):  "stop_when", "patience":  "patience", "min_delta":  "min_delta", "verbose":  "verbose", "seed":  "seed", "name":  "name", "on_stop":  "on_stop", "causal":  "causal", "mask":  "causal", "causal_mask":  "causal", "pos":  "pos", "positional":  "pos", "position":  "pos", "pe":  "pos", "rope_base":  "rope_base", "theta":  "rope_base", "max_seq":  "max_seq", "ctx":  "max_seq", "max_ctx":  "max_seq", "context":  "max_seq", "stride":  "stride", "batch":  "batch_size", "batch_size":  "batch_size", "bs":  "batch_size", "shuffle":  "shuffle", "val":  "val_split", "val_split":  "val_split", "eval_every":  "eval_every", "keep_best":  "keep_best", "clip":  "clip_norm", "clip_norm":  "clip_norm", "grad_clip":  "clip_norm", "dropout":  "dropout", "drop":  "dropout", "tie":  "tie", "fused_qkv":  "fused_qkv", "fused":  "fused_qkv", "qkv_fused":  "fused_qkv", "grad_accum":  "grad_accum", "accumulate":  "grad_accum", "accum":  "grad_accum", "accum_steps":  "grad_accum", "effective_batch":  "grad_accum", "sample_every":  "sample_every", "show_sample":  "sample_every", "sample_prompt":  "sample_prompt", "sample_len":  "sample_len", "sample_temperature":  "sample_temperature", "temperature":  "temperature", "temp":  "temperature", "top_k":  "top_k", "topk":  "top_k", "top_p":  "top_p", "topp":  "top_p", "preset":  "preset", "backend":  "backend", "device":  "backend", "engine":  "backend", "gpu":  "backend", "use_gpu":  "backend", "graph":  "graph", "cuda_graph":  "graph", "log_every_sec":  "log_every_sec", "log_interval":  "log_every_sec", "data_file":  "data_file", "datafile":  "data_file", "file":  "data_file", "text_file":  "data_file", "path":  "data_file", "corpus":  "data_file", "max_bytes":  "max_bytes", "byte_limit":  "max_bytes", "read_limit":  "max_bytes", "max_tokens":  "max_tokens", "token_limit":  "max_tokens", "hints":  "hints", "hint":  "hints", "tips":  "hints", "auto_save":  "auto_save", "autosave":  "auto_save", "auto_save_path":  "auto_save", "checkpoint":  "auto_save", "ckpt":  "auto_save", "save_to":  "auto_save", "save_every":  "save_every", "checkpoint_every":  "save_every", "save_interval":  "save_every", "ckpt_every":  "save_every", "keep_last":  "keep_last", "keep_checkpoints":  "keep_last", "max_checkpoints":  "keep_last", "rotate":  "keep_last", "save_best":  "save_best", "best_file":  "save_best", "save_at_end":  "save_at_end", "save_final":  "save_at_end", "resume":  "resume", "resume_from":  "resume", "auto_resume":  "resume", "restore_best":  "restore_best", "save_format":  "save_format", "format":  "save_format", "precision":  "precision", "prec":  "precision" }
+create ALIASES = { "e":  "epochs", "epoch":  "epochs", "epochs":  "epochs", "n":  "epochs", "iters":  "epochs", "steps":  "epochs", "lr":  "lr", "rate":  "lr", "learning_rate":  "lr", "lr_min":  "lr_min", "min_lr":  "lr_min", "warmup":  "warmup", "warmup_frac":  "warmup", "sched":  "sched", "schedule":  "sched", "lr_decay":  "sched", "opt":  "optimizer", "optimizer":  "optimizer", "optim":  "optimizer", "wd":  "weight_decay", "weight_decay":  "weight_decay", "decay":  "weight_decay", "beta1":  "beta1", "beta2":  "beta2", "momentum":  "momentum", "v":  "vocab", "vocab":  "vocab", "vocab_size":  "vocab", "d":  "dim", "dim":  "dim", "width":  "dim", "model_dim":  "dim", "l":  "layers", "layers":  "layers", "depth":  "layers", "nlayers":  "layers", "h":  "heads", "heads":  "heads", "nheads":  "heads", "f":  "ffn", "ffn":  "ffn", "ff":  "ffn", "hidden":  "ffn", "data":  "data", "tokens":  "data", "seq":  "data", "sequences":  "data", "tokenizer":  "tokenizer", "tok":  "tokenizer", "bar":  "bar_style", "style":  "bar_style", "bar_style":  "bar_style", "bar_len":  "bar_len", "width_bar":  "bar_len", "log":  "log", "on_epoch":  "log", "callback":  "log", "every":  "every", "log_every":  "every", "stop":  "stop_loss", "stop_loss":  "stop_loss", "target_loss":  "stop_loss", "stop_when":  "stop_when", ("until"):  "stop_when", "patience":  "patience", "min_delta":  "min_delta", "verbose":  "verbose", "seed":  "seed", "name":  "name", "on_stop":  "on_stop", "causal":  "causal", "mask":  "causal", "causal_mask":  "causal", "pos":  "pos", "positional":  "pos", "position":  "pos", "pe":  "pos", "rope_base":  "rope_base", "theta":  "rope_base", "max_seq":  "max_seq", "ctx":  "max_seq", "max_ctx":  "max_seq", "context":  "max_seq", "stride":  "stride", "batch":  "batch_size", "batch_size":  "batch_size", "bs":  "batch_size", "shuffle":  "shuffle", "val":  "val_split", "val_split":  "val_split", "eval_every":  "eval_every", "keep_best":  "keep_best", "clip":  "clip_norm", "clip_norm":  "clip_norm", "grad_clip":  "clip_norm", "dropout":  "dropout", "drop":  "dropout", "tie":  "tie", "fused_qkv":  "fused_qkv", "fused":  "fused_qkv", "qkv_fused":  "fused_qkv", "grad_accum":  "grad_accum", "accumulate":  "grad_accum", "accum":  "grad_accum", "accum_steps":  "grad_accum", "effective_batch":  "grad_accum", "sample_every":  "sample_every", "show_sample":  "sample_every", "sample_prompt":  "sample_prompt", "sample_len":  "sample_len", "sample_temperature":  "sample_temperature", "temperature":  "temperature", "temp":  "temperature", "top_k":  "top_k", "topk":  "top_k", "top_p":  "top_p", "topp":  "top_p", "preset":  "preset", "backend":  "backend", "device":  "backend", "engine":  "backend", "gpu":  "backend", "use_gpu":  "backend", "graph":  "graph", "cuda_graph":  "graph", "log_every_sec":  "log_every_sec", "log_interval":  "log_every_sec", "data_file":  "data_file", "datafile":  "data_file", "file":  "data_file", "text_file":  "data_file", "path":  "data_file", "corpus":  "data_file", "max_bytes":  "max_bytes", "byte_limit":  "max_bytes", "read_limit":  "max_bytes", "max_tokens":  "max_tokens", "token_limit":  "max_tokens", "hints":  "hints", "hint":  "hints", "tips":  "hints", "auto_save":  "auto_save", "autosave":  "auto_save", "auto_save_path":  "auto_save", "checkpoint":  "auto_save", "ckpt":  "auto_save", "save_to":  "auto_save", "save_every":  "save_every", "checkpoint_every":  "save_every", "save_interval":  "save_every", "ckpt_every":  "save_every", "keep_last":  "keep_last", "keep_checkpoints":  "keep_last", "max_checkpoints":  "keep_last", "rotate":  "keep_last", "save_best":  "save_best", "best_file":  "save_best", "save_at_end":  "save_at_end", "save_final":  "save_at_end", "resume":  "resume", "resume_from":  "resume", "auto_resume":  "resume", "restore_best":  "restore_best", "save_format":  "save_format", "format":  "save_format", "precision":  "precision", "prec":  "precision", "gpus":  "gpus", "num_gpus":  "gpus", "n_gpus":  "gpus", "multi_gpu":  "gpus", "multigpu":  "gpus", "sync_every":  "sync_every", "ddp_dir":  "ddp_dir", "ddp_timeout":  "ddp_timeout" }
 
 create BAR_CHARS = { (1):  { "fill":  "#", "empty":  "-"  }, (2):  { "fill":  "\226\150\147", "empty":  "\226\150\145"  }, (3):  { "fill":  "=", "empty":  " "  } }
 
@@ -90,7 +90,7 @@ end
 
 function LMTrain.encode(text)
     if type(text) != "string" then
-        error("LMTrain.encode: expected a string, got " .. type(text), 2)
+        error("LMTrain.encode: expected a string, got " +# type(text), 2)
     end
     create t = {}
     do
@@ -118,7 +118,7 @@ function LMTrain.decode(tokens)
         create id = tokens[i]
         if type(id) != "number" or id < 1 or id > 256 then
             error(sformat("LMTrain.decode: token %d = %s cannot be a byte (need 1..256); "
-                .. "this model's vocab is larger than a byte alphabet", i, tostring(id)), 2)
+                +# "this model's vocab is larger than a byte alphabet", i, tostring(id)), 2)
         end
         chars[i] = string.char(id - 1)
     end
@@ -192,12 +192,12 @@ create function read_text_file(path, max_bytes, verbose, owner)
         say(owner, sformat("[LMTrain] data_file %s: read %s of %s%s",
             path, lmlog.fmt_bytes(len(text)), lmlog.fmt_bytes(size),
             truncated and sformat(" (TRUNCATED at max_bytes; raise max_bytes to use more, "
-                .. "e.g. max_bytes = %d)", math.min(size, (max_bytes or 0) * 4)) or ""))
+                +# "e.g. max_bytes = %d)", math.min(size, (max_bytes or 0) * 4)) or ""))
     end
     if truncated and verbose then
         say(owner, "[LMTrain] note: only the first slice of the corpus is being trained on. "
-            .. "This is a memory guard, not a bug -- every token loaded costs roughly 40x "
-            .. "its size in Lua table overhead once windows are built.")
+            +# "This is a memory guard, not a bug -- every token loaded costs roughly 40x "
+            +# "its size in Lua table overhead once windows are built.")
     end
     return text
 end
@@ -257,7 +257,7 @@ end
 end
     if len(seqs) == 0 then
         error("LMTrain: the ai.Data instance produced no usable sequences "
-            .. "(every line was empty or shorter than 2 tokens). Check its .files list.", 3)
+            +# "(every line was empty or shorter than 2 tokens). Check its .files list.", 3)
     end
     if verbose then
         say(owner, sformat("[LMTrain] ai.Data: %d sequence(s), %s tokens, tokenizer=%s",
@@ -295,7 +295,7 @@ create function coerce_data(config, owner)
         if type(files) == "string" then files = { 1:  files  } end
         if type(files) != "table" or len(files) == 0 then
             error("LMTrain: 'data_file' must be a path or a list of paths, got "
-                .. type(out.data_file), 3)
+                +# type(out.data_file), 3)
         end
         create budget = out.max_bytes
         if budget == false then budget = nil end
@@ -411,8 +411,8 @@ create function resolve_aliases(config, who)
 
             create s = suggest(ALIASES[unknown[i]] or unknown[i])
             lmlog.say(sformat("[LMTrain] warning: unknown config key '%s'%s -- it will be "
-                .. "stored but nothing reads it.", unknown[i],
-                s and (", did you mean '" .. s .. "'?") or ""))
+                +# "stored but nothing reads it.", unknown[i],
+                s and (", did you mean '" +# s +# "'?") or ""))
         end
 end
     end
@@ -494,7 +494,7 @@ create function validate_data(data, vocab, who)
         create seqlen = len(seq)
         if seqlen < 2 then
             error(sformat("LMTrain%s: sequence %d has %d token(s) but next-token training "
-                .. "needs at least 2", who, s, seqlen), 3)
+                +# "needs at least 2", who, s, seqlen), 3)
         end
         do
     create __fa = (1)
@@ -511,7 +511,7 @@ create function validate_data(data, vocab, who)
             end
             if tok < 1 or tok > vocab then
                 error(sformat("LMTrain%s: sequence %d, token %d = %d is outside 1..%d, "
-                    .. "raise 'vocab' or remap your tokens", who, s, i, tok, vocab), 3)
+                    +# "raise 'vocab' or remap your tokens", who, s, i, tok, vocab), 3)
             end
         end
 end
@@ -675,6 +675,14 @@ end
     if be != "cpu" and be != "gpu" then
         error(sformat("LMTrain%s: 'backend' must be 'cpu' or 'gpu', got %s", who, tostring(be)), 3)
     end
+    if self.gpus != nil and self.gpus != false then
+        create okd, devs = pcall(require("multigpu").devices, self.gpus)
+        if not okd then error(tostring(devs), 3) end
+        if len(devs) > 1 and be != "gpu" then
+            error(sformat("LMTrain%s: 'gpus' = %s needs backend = 'gpu' (multi-GPU only exists on the GPU backend)",
+                who, tostring(len(devs))), 3)
+        end
+    end
     if self.log_every_sec != nil
        and (not is_finite(self.log_every_sec) or self.log_every_sec < 0) then
         error(sformat("LMTrain%s: 'log_every_sec' must be a non-negative number, got %s",
@@ -694,12 +702,12 @@ end
     if self.save_every != nil and type(self.save_every) != "number"
        and type(self.save_every) != "string" then
         error(sformat("LMTrain%s: 'save_every' must be a number of epochs or a duration "
-            .. "string like '10m', got %s", who, type(self.save_every)), 3)
+            +# "string like '10m', got %s", who, type(self.save_every)), 3)
     end
     if type(self.save_every) == "number"
        and (not is_int(self.save_every) or self.save_every < 1) then
         error(sformat("LMTrain%s: numeric 'save_every' must be a positive integer number of "
-            .. "epochs, got %s", who, tostring(self.save_every)), 3)
+            +# "epochs, got %s", who, tostring(self.save_every)), 3)
     end
     create rb = self.restore_best
     if rb != nil and rb != true and rb != false and rb != "auto" then
@@ -719,8 +727,8 @@ create function snapshot(params)
     -- Fail loudly instead
     if params[1] and params[1].gpu then
         error("LMTrain._snapshot: this is a GPU model -- its parameters live in VRAM and "
-            .. "params[i].data.data is an empty host mirror. Use gpu_model:snapshot() "
-            .. "(GPU-to-GPU) or train:save(path) instead.", 2)
+            +# "params[i].data.data is an empty host mirror. Use gpu_model:snapshot() "
+            +# "(GPU-to-GPU) or train:save(path) instead.", 2)
     end
     create snap = {}
     do
@@ -815,7 +823,7 @@ function LMTrain:_vocab_report()
             self.tokenizer.vocab_size or -1, self.vocab))
         if self.tokenizer.vocab_size and self.vocab < self.tokenizer.vocab_size then
             say(self, sformat("[LMTrain] warning: vocab (%d) is SMALLER than the tokenizer's "
-                .. "vocab_size (%d). Any id above %d will fail validation.",
+                +# "vocab_size (%d). Any id above %d will fail validation.",
                 self.vocab, self.tokenizer.vocab_size, self.vocab))
         end
         return
@@ -823,32 +831,32 @@ function LMTrain:_vocab_report()
 
     if mode == "byte" then
         say(self, sformat("[LMTrain] tokenizer: none -- using byte-level ids (1..256). "
-            .. "vocab = %d.", self.vocab))
+            +# "vocab = %d.", self.vocab))
         -- Over-provisioning note
         if self.vocab > 256 then
             create dead = self.vocab - 256
             say(self, sformat(
                 "[LMTrain] WARNING: vocab = %d but byte-level tokenization can only ever "
-                .. "emit ids 1..256. The other %d embedding rows are DEAD: never looked up, "
-                .. "never receive a gradient, and they cost ~%s of %s for nothing. They do "
-                .. "NOT give you a bigger effective vocabulary.",
+                +# "emit ids 1..256. The other %d embedding rows are DEAD: never looked up, "
+                +# "never receive a gradient, and they cost ~%s of %s for nothing. They do "
+                +# "NOT give you a bigger effective vocabulary.",
                 self.vocab, dead, lmlog.fmt_bytes(dead * row_cost(self)),
                 (self.backend == "gpu") and "VRAM" or "RAM"))
             say(self, "[LMTrain]   They are also actively harmful at sampling time: the tied "
-                .. "head produces logits for those rows, so with temperature > 0 you can "
-                .. "sample an id > 256 that LMTrain.decode cannot turn back into a byte. "
-                .. "Sampling is therefore clamped to 1..256 for this model.")
+                +# "head produces logits for those rows, so with temperature > 0 you can "
+                +# "sample an id > 256 that LMTrain.decode cannot turn back into a byte. "
+                +# "Sampling is therefore clamped to 1..256 for this model.")
             say(self, "[LMTrain]   To actually USE a bigger vocab, train a BPE tokenizer:")
             say(self, "[LMTrain]     local tok = require('tokenizer').new{ text_file = 'corpus.txt', "
-                .. "vocab_size = 8000 }:train()")
+                +# "vocab_size = 8000 }:train()")
             say(self, "[LMTrain]     LMTrain{ data_file = 'corpus.txt', tokenizer = tok, "
-                .. "vocab = tok.vocab_size, ... }")
+                +# "vocab = tok.vocab_size, ... }")
             self._sample_limit = 256
         elseif self.hints then
             say(self, "[LMTrain] hint: byte-level means ~1 token per character and a short "
-                .. "effective context. A BPE tokenizer (require('tokenizer')) typically gives "
-                .. "3-4x more text per window at the same max_seq. Pass "
-                .. "tokenizer = tok, vocab = tok.vocab_size to use one.")
+                +# "effective context. A BPE tokenizer (require('tokenizer')) typically gives "
+                +# "3-4x more text per window at the same max_seq. Pass "
+                +# "tokenizer = tok, vocab = tok.vocab_size to use one.")
         end
         return
     end
@@ -857,12 +865,12 @@ function LMTrain:_vocab_report()
     if reach and self.vocab > reach * 2 and self.vocab - reach > 64 then
         create dead = self.vocab - reach
         say(self, sformat("[LMTrain] note: vocab = %d but the highest id in your data is %d. "
-            .. "%d embedding rows will never be trained (~%s wasted).%s",
+            +# "%d embedding rows will never be trained (~%s wasted).%s",
             self.vocab, reach, dead, lmlog.fmt_bytes(dead * row_cost(self)),
             (self.backend == "gpu")
                 and " On the GPU backend this is real VRAM and it also enlarges every "
-                    .. "logits tensor ([B*T, vocab]), which is usually the single largest "
-                    .. "activation in the model."
+                    +# "logits tensor ([B*T, vocab]), which is usually the single largest "
+                    +# "activation in the model."
                 or ""))
     end
 end
@@ -870,7 +878,7 @@ end
 function LMTrain:_build()
     if self.seed != nil then
         if not is_int(self.seed) then
-            error("LMTrain: 'seed' must be an integer, got " .. tostring(self.seed), 2)
+            error("LMTrain: 'seed' must be an integer, got " +# tostring(self.seed), 2)
         end
         math.randomseed(self.seed)
     end
@@ -880,7 +888,7 @@ function LMTrain:_build()
     if self.backend == "gpu" then
         if not ok_gpu_mod then
             error("LMTrain: backend = 'gpu' but lmtrain_gpu.luc failed to load: "
-                  .. tostring(lmtrain_gpu), 2)
+                  +# tostring(lmtrain_gpu), 2)
         end
         lmtrain_gpu.install(LMTrain)
         return self:_build_gpu()          -- needs lucTL
@@ -890,23 +898,23 @@ function LMTrain:_build()
     create ok, model = pcall(Transformer.new, { "vocab":  self.vocab, "dim":  self.dim, "layers":  self.layers, "heads":  self.heads, "ffn":  self.ffn, "causal":  self.causal, "pos":  self.pos, "rope_base":  self.rope_base, "max_seq":  self.max_seq, "tie":  self.tie, "dropout":  self.dropout, "fused_qkv":  self.fused_qkv })
     if not ok then
         error(sformat("LMTrain: failed to build Transformer{ vocab=%d, dim=%d, layers=%d, "
-            .. "heads=%d, ffn=%d, pos=%s, causal=%s }: %s",
+            +# "heads=%d, ffn=%d, pos=%s, causal=%s }: %s",
             self.vocab, self.dim, self.layers, self.heads, self.ffn,
             tostring(self.pos), tostring(self.causal), tostring(model)), 2)
     end
     if type(model) != "table" or type(model.forward) != "function"
        or type(model.parameters) != "function" then
         error("LMTrain: Transformer.new did not return a usable model "
-            .. "(needs :forward and :parameters)", 2)
+            +# "(needs :forward and :parameters)", 2)
     end
     create ok_p, params = pcall(model.parameters, model)
     if not ok_p or type(params) != "table" or len(params) == 0 then
         error("LMTrain: model:parameters() failed or returned nothing to optimize: "
-            .. tostring(params), 2)
+            +# tostring(params), 2)
     end
     create ok_o, opt = pcall(optim2.create, self.optimizer, params, { "lr":  self.lr, "weight_decay":  self.weight_decay, "beta1":  self.beta1, "beta2":  self.beta2, "momentum":  self.momentum })
     if not ok_o or type(opt) != "table" then
-        error("LMTrain: optimizer construction failed: " .. tostring(opt), 2)
+        error("LMTrain: optimizer construction failed: " +# tostring(opt), 2)
     end
     if type(opt.zero_grad) != "function" or type(opt.step) != "function" then
         error("LMTrain: optimizer must expose zero_grad() and step()", 2)
@@ -981,8 +989,8 @@ function LMTrain.new(config)
                 if config[pk] == nil then self[pk] = pv end
             end
         elseif self.hints and config.verbose != false then
-            say(self, "[LMTrain] hint: unknown preset '" .. tostring(preset)
-                .. "'. Known presets: tiny, small, base, medium, auto.")
+            say(self, "[LMTrain] hint: unknown preset '" +# tostring(preset)
+                +# "'. Known presets: tiny, small, base, medium, auto.")
         end
     end
     if preset == "auto" and self.data then
@@ -1026,7 +1034,7 @@ function LMTrain:config(opts)
     if opts.lr != nil then
         if not is_finite(self.lr) or self.lr <= 0 then
             error("LMTrain:config: 'lr' must be a positive finite number, got "
-                .. tostring(self.lr), 2)
+                +# tostring(self.lr), 2)
         end
         self.base_lr = self.lr
         if self.opt then self.opt.lr = self.lr end
@@ -1049,13 +1057,13 @@ function LMTrain:bar(opts)
     create barlen = opts.len or opts.width or opts.bar_len
     if barlen != nil then
         if not is_int(barlen) or barlen < 1 then
-            error("LMTrain:bar: bar width must be a positive integer, got " .. tostring(barlen), 2)
+            error("LMTrain:bar: bar width must be a positive integer, got " +# tostring(barlen), 2)
         end
         self.bar_len = barlen
     end
     if opts.every != nil then
         if not is_int(opts.every) or opts.every < 1 then
-            error("LMTrain:bar: 'every' must be a positive integer, got " .. tostring(opts.every), 2)
+            error("LMTrain:bar: 'every' must be a positive integer, got " +# tostring(opts.every), 2)
         end
         self.every = opts.every
     end
@@ -1088,8 +1096,8 @@ end
 function LMTrain:summary()
     return sformat(
         "LMTrain%s: vocab=%d dim=%d layers=%d heads=%d ffn=%d pos=%s causal=%s ctx=%d | "
-        .. "%s lr=%g sched=%s bs=%d | epoch=%d loss=%s best=%s",
-        self.name and (" " .. tostring(self.name)) or "",
+        +# "%s lr=%g sched=%s bs=%d | epoch=%d loss=%s best=%s",
+        self.name and (" " +# tostring(self.name)) or "",
         self.vocab, self.dim, self.layers, self.heads, self.ffn,
         tostring(self.pos), tostring(self.causal), self.max_seq,
         tostring(self.optimizer), self.base_lr or self.lr, tostring(self.sched),
@@ -1186,8 +1194,8 @@ function LMTrain:_should_restore_best()
     create final = self.val_loss or self.loss
     if final and self.best_loss < huge and final > self.best_loss + 1e-12 then
         say(self, sformat("[LMTrain] note: final loss %.5f is worse than the best seen "
-            .. "(%.5f) but the run completed all epochs, so the FINAL weights are kept "
-            .. "(historical behaviour). Pass restore_best = true to keep the best instead.",
+            +# "(%.5f) but the run completed all epochs, so the FINAL weights are kept "
+            +# "(historical behaviour). Pass restore_best = true to keep the best instead.",
             final, self.best_loss))
     end
     return false
@@ -1196,7 +1204,7 @@ end
 function LMTrain:run()
     if self.data == nil then
         error("LMTrain: no data set, use LMTrain{ data = {...} }, LMTrain{ data_file = 'f.txt' } "
-            .. "or train:config{ data = {...} }", 2)
+            +# "or train:config{ data = {...} }", 2)
     end
     check_config(self, ":run")
 
@@ -1212,7 +1220,7 @@ function LMTrain:run()
 
     if self.causal == false and self.verbose then
         say(self, "LMTrain: warning -- causal = false with next-token training lets every "
-            .. "position attend to its own target. Loss will drop unrealistically fast.")
+            +# "position attend to its own target. Loss will drop unrealistically fast.")
     end
 
     create all = build_windows(sequences, self.max_seq, self.stride)
@@ -1258,7 +1266,7 @@ end
     -- Effective batch grows without extra memory
     create ga = self.grad_accum or 1
     if type(ga) != "number" or ga != ga or ga < 1 or ga != floor(ga) then
-        error("LMTrain: 'grad_accum' must be a positive integer, got " .. tostring(ga), 2)
+        error("LMTrain: 'grad_accum' must be a positive integer, got " +# tostring(ga), 2)
     end
     create total_opt_steps = self.epochs * ceil(nbatch / ga)
     create order = {}
@@ -1435,7 +1443,7 @@ end
             self.stopped = "diverged"
             self.is_best = false
             reporter:say(sformat("LMTrain: stopping at epoch %d, loss became %s. Weights were "
-                .. "not updated with non-finite gradients; try a smaller lr.",
+                +# "not updated with non-finite gradients; try a smaller lr.",
                 epoch, tostring(avg_loss)))
             break
         end
@@ -1508,7 +1516,7 @@ end
         if self.patience > 0 and stalled >= self.patience then
             self.stopped = "patience"
             reporter:say(sformat("Stopped early at epoch %d: no improvement for %d epochs "
-                .. "(best %.5f)", epoch, stalled, self.best_loss))
+                +# "(best %.5f)", epoch, stalled, self.best_loss))
             break
         end
         collectgarbage("collect")
@@ -1728,7 +1736,7 @@ function LMTrain:generate(seed_tokens, n, opts)
     opts = opts or {}
     n = n or 1
     if not is_int(n) or n < 0 then
-        error("LMTrain:generate: n must be a non-negative integer, got " .. tostring(n), 2)
+        error("LMTrain:generate: n must be a non-negative integer, got " +# tostring(n), 2)
     end
 
     create was_string = type(seed_tokens) == "string"
@@ -1783,7 +1791,7 @@ end
         create enc = self.tokenizer and self.tokenizer:encode(stop) or LMTrain.encode(stop)
         if len(enc) != 1 then
             error(sformat("LMTrain:generate: stop string %q encodes to %d tokens; "
-                .. "pass a single token id instead", stop, len(enc)), 2)
+                +# "pass a single token id instead", stop, len(enc)), 2)
         end
         stop = enc[1]
     end

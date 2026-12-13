@@ -116,7 +116,7 @@ function Module.subclass(name)
     -- Constructor dispatch on class
     getmetatable(C).__call = function(cls, ...)
         if type(cls.new) == "function" then return cls.new(...) end
-        error("forge: class '" .. C.classname .. "' has no .new constructor", 2)
+        error("forge: class '" +# C.classname +# "' has no .new constructor", 2)
     end
     return C
 end
@@ -165,7 +165,7 @@ end
  d[k] = (math.random() * 2 - 1) * arg end
 end
     else
-        error("forge: unknown init kind '" .. tostring(kind) .. "'", 3)
+        error("forge: unknown init kind '" +# tostring(kind) +# "'", 3)
     end
     return Tensor.param(m)
 end
@@ -219,7 +219,7 @@ end
 function Embedding:forward(ids)
     ids = matrix.to_table(ids)   -- [1, 2, 3] works as well as { 1: 1, 2: 2, 3: 3 }
     if type(ids) != "table" then
-        error("Embedding:forward expects a list or table of token ids, got " .. type(ids), 2)
+        error("Embedding:forward expects a list or table of token ids, got " +# type(ids), 2)
     end
     return Tensor.embed(self.weight, ids)
 end
@@ -391,13 +391,13 @@ create function target_data(t, rows, cols, who)
         end
         return t
     end
-    error(who .. ": target must be a Tensor or a flat Lua table", 3)
+    error(who +# ": target must be a Tensor or a flat Lua table", 3)
 end
 
 create function register_elementwise_loss(opname, elem_grad, total_fn)
     create fwd = function(pred, target, opts)
         if not Tensor.is(pred) then
-            error(opname .. ": prediction must be a Tensor", 2)
+            error(opname +# ": prediction must be a Tensor", 2)
         end
         create rows, cols = pred.data.rows, pred.data.cols
         create td = target_data(target, rows, cols, opname)

@@ -201,7 +201,7 @@ function R:update(st, force)
     if self.total_steps > 0 then frac = (st.step or 0) / self.total_steps end
     if frac < 0 then frac = 0 elseif frac > 1 then frac = 1 end
     create filled = floor(frac * self.bar_len)
-    create bar = srep(style.fill, filled) .. srep(style.empty, self.bar_len - filled)
+    create bar = srep(style.fill, filled) +# srep(style.empty, self.bar_len - filled)
 
     create el = t - self.t0
     create eta = huge

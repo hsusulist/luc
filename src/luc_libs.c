@@ -48,6 +48,7 @@ LFN(f_error){ UNUSED_SELF;
     if(v.t==LT_STR && (nargs<2 || checknum(L,base,nargs,1,"error")!=0)){
         char b[1200]; Str *src=NULL; int line=luc_curline(L,&src);
         snprintf(b,sizeof b,"%s:%d: %s",src?src->s:"?",line,AS_STR(v)->s);
+        luc_dg_user(b);
         luc_throw(cstrv(b));
     }
     luc_throw(v);
@@ -64,15 +65,16 @@ LFN(f_assert){ UNUSED_SELF;
 LFN(f_pcall){ UNUSED_SELF;
     if(nargs<1) luc_error("bad argument #1 to 'pcall' (value expected)");
     ErrJmp ej; ej.prev=V.errjmp; V.errjmp=&ej;
+    ErrJmp *volatile savepj=luc_pcall_jb; luc_pcall_jb=&ej;
     volatile int savenci=L->nci, savetop=L->top;
     if(setjmp(ej.jb)==0){
         int n=vm_call(L,base,nargs-1,-1);
-        V.errjmp=ej.prev;
+        V.errjmp=ej.prev; luc_pcall_jb=savepj;
         for(int i=n;i>0;i--) L->stack[base+i]=L->stack[base+i-1];
         L->stack[base]=mkbool(1);
         return n+1;
     }
-    V.errjmp=ej.prev;
+    V.errjmp=ej.prev; luc_pcall_jb=savepj;
     L->nci=savenci; L->top=savetop;
     close_upvals(L,base);
     L->stack[base]=mkbool(0); L->stack[base+1]=V.errval;
@@ -595,15 +597,16 @@ LFN(f_xpcall){ UNUSED_SELF;
     L->stack[scratch]=AR(0);
     for(int i=0;i<na;i++) L->stack[scratch+1+i]=L->stack[base+2+i];
     ErrJmp ej; ej.prev=V.errjmp; V.errjmp=&ej;
+    ErrJmp *volatile savepj=luc_pcall_jb; luc_pcall_jb=&ej;
     volatile int savenci=L->nci, savetop=L->top;
     if(setjmp(ej.jb)==0){
         int n=vm_call(L,scratch,na,-1);
-        V.errjmp=ej.prev;
+        V.errjmp=ej.prev; luc_pcall_jb=savepj;
         for(int i=n-1;i>=0;i--) L->stack[base+1+i]=L->stack[scratch+i];
         L->stack[base]=mkbool(1);
         return n+1;
     }
-    V.errjmp=ej.prev;
+    V.errjmp=ej.prev; luc_pcall_jb=savepj;
     L->nci=savenci; L->top=savetop;
     close_upvals(L,scratch);
     Value err=V.errval;
@@ -622,6 +625,172 @@ LFN(f_xpcall){ UNUSED_SELF;
     return 2;
 }
 
+/* ---- presets: create preset NAME() ... end -----------------------------------------
+   __preset(name, [k1, v1, ...]) builds the object:
+     page1()            -> a fresh table { key = value, ... } (page1({ title = "x" }) overrides)
+     page1.add(k, v)    add a line, or change it when the key is already there
+     page1.remove(k)    remove the line with that key (remove(k, v): only if the value is v)
+     page1.remove(n)    remove line n (1 = first line)
+     page1.get(k)  page1.keys()  page1.count()   preset.page1 = the same object
+   Store S = { "k": list, "v": list, "name": str, "obj": object }; every method keeps S in up[0]. */
+static Table *pre_S(CFunc *self){ return AS_TAB(self->up[0]); }
+static Table *pre_K(Table *S){ return AS_TAB(tab_get(S,cstrv("k"))); }
+static Table *pre_V(Table *S){ return AS_TAB(tab_get(S,cstrv("v"))); }
+/* colon form page1:add(...) passes the object first: skip it */
+static int pre_first(LucState *L,int base,int nargs,Table *S){
+    Value o=tab_get(S,cstrv("obj"));
+    if(nargs>0 && AR(0).t==LT_TABLE && o.t==LT_TABLE && AS_TAB(AR(0))==AS_TAB(o)) return 1;
+    return 0;
+}
+static int pre_find(Table *K,Value key){
+    for(int i=0;i<K->alen;i++) if(val_rawequal(K->arr[i],key)) return i;
+    return -1;
+}
+static int pre_same(Value a,Value b){
+    if(val_rawequal(a,b)) return 1;
+    if((a.t==LT_STR||a.t==LT_NUM)&&(b.t==LT_STR||b.t==LT_NUM)){
+        Str *x=tostr(a),*y=tostr(b);
+        return x->len==y->len && !memcmp(x->s,y->s,(size_t)x->len);
+    }
+    return 0;
+}
+static void pre_delete(Table *T,int i){
+    memmove(T->arr+i,T->arr+i+1,sizeof(Value)*(size_t)(T->alen-i-1));
+    T->alen--; T->ver++;
+}
+static const char *pre_name(Table *S){
+    Value n=tab_get(S,cstrv("name"));
+    return n.t==LT_STR?AS_STR(n)->s:"?";
+}
+LFN(f_preset_call){
+    Table *S=pre_S(self),*K=pre_K(S),*V2=pre_V(S);
+    Table *out=tab_new(0);
+    RET(0,mkobj(LT_TABLE,out));
+    for(int i=0;i<K->alen;i++) tab_set(out,K->arr[i],V2->arr[i]);
+    if(nargs>=2 && AR(1).t==LT_TABLE){                 /* page1({ "title": "x" }) */
+        Value k=NIL,ok,ov;
+        while(tab_next(AS_TAB(AR(1)),k,&ok,&ov)){ tab_set(out,ok,ov); k=ok; }
+    }else if(nargs>=2 && AR(1).t!=LT_NIL)
+        luc_error("preset %s(...): pass a table of changes, e.g. %s({ \"title\": \"x\" })",pre_name(S),pre_name(S));
+    return 1;
+}
+LFN(f_preset_add){
+    Table *S=pre_S(self),*K=pre_K(S),*V2=pre_V(S);
+    int a=pre_first(L,base,nargs,S);
+    if(nargs-a<2) luc_error("%s.add(key, value): needs a key and a value",pre_name(S));
+    Value k=AR(a),v=AR(a+1);
+    if(k.t!=LT_STR&&k.t!=LT_NUM) luc_error("%s.add: the key must be text or a number",pre_name(S));
+    int i=pre_find(K,k);
+    if(i>=0){ V2->arr[i]=v; V2->ver++; }
+    else { list_push(K,k); list_push(V2,v); }
+    RET(0,mkbool(1)); return 1;
+}
+LFN(f_preset_remove){
+    Table *S=pre_S(self),*K=pre_K(S),*V2=pre_V(S);
+    int a=pre_first(L,base,nargs,S);
+    if(nargs-a<1) luc_error("%s.remove(key) or %s.remove(line number)",pre_name(S),pre_name(S));
+    Value k=AR(a);
+    int i=-1;
+    if(k.t==LT_NUM && nargs-a==1 && pre_find(K,k)<0){       /* remove(2) = line 2 */
+        double n=k.u.n;
+        if(n!=floor(n)) luc_error("%s.remove: line number must be a whole number",pre_name(S));
+        if(n>=1 && n<=K->alen) i=(int)n-1;
+    }else{
+        i=pre_find(K,k);
+        if(i<0 && k.t==LT_STR){                              /* "Sword" also finds key 50 written as text */
+            for(int j=0;j<K->alen;j++) if(pre_same(K->arr[j],k)){ i=j; break; }
+        }
+        if(i>=0 && nargs-a>=2 && !pre_same(V2->arr[i],AR(a+1))) i=-1;
+    }
+    if(i<0){ RET(0,mkbool(0)); return 1; }
+    pre_delete(K,i); pre_delete(V2,i);
+    RET(0,mkbool(1)); return 1;
+}
+LFN(f_preset_get){
+    Table *S=pre_S(self),*K=pre_K(S),*V2=pre_V(S);
+    int a=pre_first(L,base,nargs,S);
+    int i=nargs>a?pre_find(K,AR(a)):-1;
+    if(i<0 && nargs>a && AR(a).t==LT_STR)
+        for(int j=0;j<K->alen;j++) if(pre_same(K->arr[j],AR(a))){ i=j; break; }
+    if(i<0){ RET(0,nargs>a+1?AR(a+1):NIL); return 1; }
+    RET(0,V2->arr[i]); return 1;
+}
+LFN(f_preset_keys){
+    Table *S=pre_S(self),*K=pre_K(S);
+    Table *out=tab_new(1);
+    RET(0,mkobj(LT_LIST,out));
+    for(int i=0;i<K->alen;i++) list_push(out,K->arr[i]);
+    (void)nargs; return 1;
+}
+LFN(f_preset_count){
+    Table *S=pre_S(self);
+    (void)nargs; RET(0,mknum((double)pre_K(S)->alen)); return 1;
+}
+LFN(f_preset_tostring){
+    Table *S=pre_S(self);
+    char b[160]; int n=snprintf(b,sizeof b,"preset %s (%d lines)",pre_name(S),pre_K(S)->alen);
+    (void)nargs; RET(0,strv(b,n)); return 1;
+}
+static Value pre_fn(CFn fn,const char *name,Value S){
+    CFunc *c=cfunc_new(fn,name,1); c->up[0]=S;
+    return mkobj(LT_CFUNC,c);
+}
+LFN(f_preset){ UNUSED_SELF;
+    Str *name=checkstr(L,base,nargs,0,"__preset");
+    if(nargs<2||AR(1).t!=LT_LIST) luc_error("__preset: internal call needs (name, list)");
+    Table *src=AS_TAB(AR(1));
+    ensure_stack(L,base+nargs+8);
+    Table *S=tab_new(0);
+    Value Sv=mkobj(LT_TABLE,S);
+    L->stack[base+nargs+1]=Sv;                     /* keep reachable while building */
+    Table *K=tab_new(1),*V2=tab_new(1);
+    tab_set(S,cstrv("k"),mkobj(LT_LIST,K));
+    tab_set(S,cstrv("v"),mkobj(LT_LIST,V2));
+    tab_set(S,cstrv("name"),mkobj(LT_STR,name));
+    for(int i=0;i+1<src->alen;i+=2){
+        int j=pre_find(K,src->arr[i]);
+        if(j>=0) V2->arr[j]=src->arr[i+1];         /* same key twice: last one wins */
+        else { list_push(K,src->arr[i]); list_push(V2,src->arr[i+1]); }
+    }
+    Table *obj=tab_new(0);
+    Value ov=mkobj(LT_TABLE,obj);
+    L->stack[base+nargs+2]=ov;
+    tab_set(S,cstrv("obj"),ov);
+    tab_set(obj,cstrv("add"),pre_fn(f_preset_add,"add",Sv));
+    tab_set(obj,cstrv("remove"),pre_fn(f_preset_remove,"remove",Sv));
+    tab_set(obj,cstrv("get"),pre_fn(f_preset_get,"get",Sv));
+    tab_set(obj,cstrv("keys"),pre_fn(f_preset_keys,"keys",Sv));
+    tab_set(obj,cstrv("count"),pre_fn(f_preset_count,"count",Sv));
+    tab_set(obj,cstrv("name"),mkobj(LT_STR,name));
+    Table *mt=tab_new(0);
+    L->stack[base+nargs+3]=mkobj(LT_TABLE,mt);
+    tab_set(mt,cstrv("__call"),pre_fn(f_preset_call,"preset",Sv));
+    tab_set(mt,cstrv("__tostring"),pre_fn(f_preset_tostring,"__tostring",Sv));
+    obj->meta=mt;
+    /* global registry: preset.NAME */
+    Value reg=tab_get(V.globals,cstrv("preset"));
+    if(reg.t!=LT_TABLE){
+        Table *r=tab_new(0); reg=mkobj(LT_TABLE,r);
+        tab_set(V.globals,cstrv("preset"),reg);
+    }
+    tab_set(AS_TAB(reg),mkobj(LT_STR,name),ov);
+    /* __presets: same objects, used by connect(preset.name()) */
+    Value hid=tab_get(V.globals,cstrv("__presets"));
+    if(hid.t!=LT_TABLE){ hid=mkobj(LT_TABLE,tab_new(0)); tab_set(V.globals,cstrv("__presets"),hid); }
+    tab_set(AS_TAB(hid),mkobj(LT_STR,name),ov);
+    RET(0,ov); return 1;
+}
+
+/* connect(function.f()) ran while f did not exist yet (e.g. inside a function that was
+   called before 'create function f') */
+LFN(f_connect_missing){ UNUSED_SELF;
+    Str *n=checkstr(L,base,nargs,0,"connect");
+    int line=nargs>1&&AR(1).t==LT_NUM?(int)AR(1).u.n:0;
+    luc_error("connect(function.%s()) on line %d: function %s is not created yet "
+              "(its 'create function %s' line has not run)",n->s,line,n->s,n->s);
+    return 0;
+}
+
 void lucL_open_base(void){
     Table *g=V.globals;
     reg(g,"print",f_print);          reg(g,"tostring",f_tostring);
@@ -637,6 +806,8 @@ void lucL_open_base(void){
     reg(g,"__import",f_import);
     reg(g,"__get",f_get);
     reg(g,"__pack",f_pack);
+    reg(g,"__preset",f_preset);
+    reg(g,"__connect_missing",f_connect_missing);
     reg(g,"__import_from",f_import_from);
     reg(g,"setmetatable",f_setmetatable);
     reg(g,"getmetatable",f_getmetatable);
@@ -894,7 +1065,7 @@ LFN(f_task_spawn){ UNUSED_SELF;
     Value res[32]; int nres=0;
     if(co_resume(co,NULL,0,res,&nres)){
         Str *s=tostr(V.errval);
-        fprintf(stderr,"luc: error in task.spawn: %s\n",s->s);
+        luc_report_error(s->s,"this happened inside task.spawn; the rest of the program kept running");
     }
     RET(0,cv); return 1;
 }
@@ -2805,6 +2976,25 @@ LFN(f_os_rename){ UNUSED_SELF;
     if(rename(a->s,b->s)==0){ RET(0,mkbool(1)); return 1; }
     RET(0,NIL); RET(1,cstrv("could not rename file")); return 2;
 }
+/* os.args(): every command-line word, [luc exe, script, args...] (0-based list) */
+LFN(f_os_args){ UNUSED_SELF;
+    Table *t=tab_new(1);
+    for(int i=0;i<luc_argc;i++) list_push(t,cstrv(luc_argv[i]));
+    RET(0,mkobj(LT_LIST,t)); return 1;
+}
+/* os.exe(): full path of the running luc binary (nil if unknown) */
+LFN(f_os_exe){ UNUSED_SELF;
+    char buf[4096];
+#if defined(_WIN32)
+    DWORD n=GetModuleFileNameA(NULL,buf,(DWORD)sizeof buf);
+    if(n>0 && n<sizeof buf){ RET(0,strv(buf,(int)n)); return 1; }
+#else
+    ssize_t n=readlink("/proc/self/exe",buf,sizeof buf-1);
+    if(n>0){ RET(0,strv(buf,(int)n)); return 1; }
+#endif
+    if(luc_argc>0 && luc_argv[0]){ RET(0,cstrv(luc_argv[0])); return 1; }
+    RET(0,NIL); return 1;
+}
 LFN(f_os_sleep){ UNUSED_SELF;
     luc_sleep(checknum(L,base,nargs,0,"sleep")); return 0;
 }
@@ -2835,6 +3025,7 @@ void lucL_open_os(void){
     reg(o,"exit",f_os_exit);   reg(o,"getenv",f_os_getenv);
     reg(o,"remove",f_os_remove);reg(o,"rename",f_os_rename);
     reg(o,"sleep",f_os_sleep);
+    reg(o,"args",f_os_args);  reg(o,"exe",f_os_exe);
     reg(o,"execute",f_os_execute);
 }
 

@@ -3,9 +3,9 @@ static void ed_cfg_path(char *out,size_t cap){
     char base[1024]; DWORD n;
     out[0]=0;
     n=GetEnvironmentVariableA("APPDATA",base,sizeof base);
-    if(n>0&&n<sizeof base){ snprintf(out,cap,"%s\\LUC\\lcode.cfg",base); return; }
+    if(n>0&&n<sizeof base){ snprintf(out,cap,"%s" ED_S "LUC" ED_S "lcode.cfg",base); return; }
     n=GetEnvironmentVariableA("USERPROFILE",base,sizeof base);
-    if(n>0&&n<sizeof base) snprintf(out,cap,"%s\\.lcode.cfg",base);
+    if(n>0&&n<sizeof base) snprintf(out,cap,"%s" ED_S ".lcode.cfg",base);
 }
 static void ed_cfg_split(char *line,char *key,size_t kcap,char *val,size_t vcap){
     char *eq=strchr(line,'=');
@@ -39,6 +39,7 @@ static void ed_cfg_title(char *dst,size_t cap,const char *val){
 }
 static void ed_layout_defaults(Editor *e){
     e->show_ex=1;
+    e->opt_autoclose=1;
     e->exw=ED_EXW;
     e->ex_side=0;
     snprintf(e->ex_title,sizeof e->ex_title,"EXPLORER");
@@ -47,6 +48,29 @@ static void ed_layout_defaults(Editor *e){
     e->panel_h=ED_PANEL_DEF;
     snprintf(e->panel_title,sizeof e->panel_title,"TERMINAL");
     snprintf(e->panel_content,sizeof e->panel_content,"terminal");
+    /* scrollbar: a small white bar on an empty track */
+    e->sb_on=1; e->sb_style=1;
+    snprintf(e->sb_thumb,sizeof e->sb_thumb,"\x1b[38;2;220;220;220m");
+    snprintf(e->sb_track,sizeof e->sb_track,"\x1b[38;2;70;70;70m");
+    e->sb_trackbg[0]=0;
+    e->fold_gutter=1;
+    snprintf(e->fold_open,sizeof e->fold_open,"\xe2\x96\xbe");     /* ▾ */
+    snprintf(e->fold_closed,sizeof e->fold_closed,"\xe2\x96\xb8");   /* ▸ */
+}
+/* "#rrggbb" or "r,g,b" -> an SGR color sequence (fg or bg); 0 when invalid */
+static int ed_cfg_color(const char *val,char *out,size_t cap,int bg){
+    int r,g,b;
+    if(!ed_color_parse(val,&r,&g,&b)) return 0;
+    snprintf(out,cap,"\x1b[%d;2;%d;%d;%dm",bg?48:38,r,g,b);
+    return 1;
+}
+/* One display column of UTF-8 (an arrow / bar glyph from plugin.cfg) */
+static void ed_cfg_glyph(char *dst,size_t cap,const char *val){
+    size_t n=0;
+    if(!val[0]) return;
+    n=1; while(val[n]&&((unsigned char)val[n]&0xC0)==0x80) n++;
+    if(n>=cap) return;
+    memcpy(dst,val,n); dst[n]=0;
 }
 enum {
     KB_FIND=0, KB_PFIND, KB_SAVE, KB_UNDO, KB_REDO, KB_COPY, KB_PASTE, KB_CUT,
@@ -170,6 +194,27 @@ static void ed_layout_key(Editor *e,const char *key,const char *val){
         e->panel_h=n;
     } else if(!strcmp(key,"terminal.content")){
         snprintf(e->panel_content,sizeof e->panel_content,"%s",val[0]?val:"terminal");
+    } else if(!strcmp(key,"scrollbar")||!strcmp(key,"scrollbar.enabled")){
+        e->sb_on=ed_cfg_bool(val);
+    } else if(!strcmp(key,"scrollbar.style")){
+        if(!strcmp(val,"thin")) e->sb_style=0;
+        else if(!strcmp(val,"half")||!strcmp(val,"bar")) e->sb_style=1;
+        else if(!strcmp(val,"block")||!strcmp(val,"wide")) e->sb_style=2;
+        else if(!strcmp(val,"line")) e->sb_style=3;
+    } else if(!strcmp(key,"scrollbar.thumb")||!strcmp(key,"scrollbar.color")){
+        ed_cfg_color(val,e->sb_thumb,sizeof e->sb_thumb,0);
+    } else if(!strcmp(key,"scrollbar.track")){
+        if(!strcmp(val,"none")) e->sb_track[0]=0;
+        else ed_cfg_color(val,e->sb_track,sizeof e->sb_track,0);
+    } else if(!strcmp(key,"scrollbar.background")){
+        if(!strcmp(val,"none")) e->sb_trackbg[0]=0;
+        else ed_cfg_color(val,e->sb_trackbg,sizeof e->sb_trackbg,1);
+    } else if(!strcmp(key,"fold")||!strcmp(key,"fold.enabled")||!strcmp(key,"gutter.fold")){
+        e->fold_gutter=ed_cfg_bool(val);
+    } else if(!strcmp(key,"fold.open")){
+        ed_cfg_glyph(e->fold_open,sizeof e->fold_open,val);
+    } else if(!strcmp(key,"fold.closed")){
+        ed_cfg_glyph(e->fold_closed,sizeof e->fold_closed,val);
     }
 }
 /* Read only the layout keys a plugin.cfg carries (other keys are ignored) */
@@ -202,7 +247,7 @@ static void ed_cfg_save(Editor *e){
     if(f){
         fprintf(f,"icons=%s\ntheme=%s\nguides=%d\n",
             e->icons_nerd?"nerd":"none",ed_theme_cur,e->opt_guides?1:0);
-        fprintf(f,"autosave=%d\n",e->opt_autosave?1:0);
+        fprintf(f,"autosave=%d\nautoclose=%d\n",e->opt_autosave?1:0,e->opt_autoclose?1:0);
         fprintf(f,"explorer=%d\nexplorer.title=%s\nexplorer.side=%s\n"
                  "explorer.width=%d\nexplorer.content=%s\n",
             e->show_ex?1:0,e->ex_title,e->ex_side?"right":"left",
@@ -229,6 +274,7 @@ static void ed_cfg_load(Editor *e){
         else if(!strcmp(key,"icons")) e->icons_nerd=!strcmp(val,"nerd")||ed_cfg_bool(val);
         else if(!strcmp(key,"guides")) e->opt_guides=ed_cfg_bool(val);
         else if(!strcmp(key,"autosave")) e->opt_autosave=ed_cfg_bool(val);
+        else if(!strcmp(key,"autoclose")) e->opt_autoclose=ed_cfg_bool(val);
         else if(!strncmp(key,"key.",4)) ed_bind_parse(e,key+4,val);
         else ed_layout_key(e,key,val);
     }
@@ -258,11 +304,11 @@ static void ed_plug_dir(Editor *e,char *out,size_t cap){
         while(k>0&&exe[k-1]!='\\'&&exe[k-1]!='/') k--;
         if(k>0&&k+8<cap){
             memcpy(out,exe,k); out[k]=0;
-            snprintf(out+k,cap-k,"\\plugin");
+            snprintf(out+k,cap-k,ED_S "plugin");
             if(GetFileAttributesA(out)!=INVALID_FILE_ATTRIBUTES) return;
         }
     }
-    snprintf(out,cap,".\\plugin");
+    snprintf(out,cap,"." ED_S "plugin");
     if(GetFileAttributesA(out)==INVALID_FILE_ATTRIBUTES) out[0]=0;
     (void)e;
 }
@@ -307,15 +353,15 @@ static void ed_plug_cfg_read(const char *path,Plug *p){
 static void ed_plug_scan_dir(Editor *e,const char *plugdir){
     char pat[1120]; WIN32_FIND_DATAA fd; HANDLE fh;
     if(!plugdir[0]) return;
-    snprintf(pat,sizeof pat,"%s\\*",plugdir);
+    snprintf(pat,sizeof pat,"%s" ED_S "*",plugdir);
     fh=FindFirstFileA(pat,&fd);
     if(fh==INVALID_HANDLE_VALUE) return;
     do{
         char sub[1120], cfg[1200];
         if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
         if(!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) continue;
-        snprintf(sub,sizeof sub,"%s\\%s",plugdir,fd.cFileName);
-        snprintf(cfg,sizeof cfg,"%s\\plugin.cfg",sub);
+        snprintf(sub,sizeof sub,"%s" ED_S "%s",plugdir,fd.cFileName);
+        snprintf(cfg,sizeof cfg,"%s" ED_S "plugin.cfg",sub);
         if(GetFileAttributesA(cfg)==INVALID_FILE_ATTRIBUTES) continue;
         /* same name overrides (e.g. plugin/luc tunes the built-in) */
         { Plug tmp; size_t j;
@@ -344,7 +390,7 @@ static void ed_themes_scan_plugin(const char *cfg){
     while(n>0&&dir[n-1]!='\\'&&dir[n-1]!='/') n--;
     if(n==0) return;
     dir[n-1]=0;
-    snprintf(pat,sizeof pat,"%s\\*.theme",dir);
+    snprintf(pat,sizeof pat,"%s" ED_S "*.theme",dir);
     fh=FindFirstFileA(pat,&fd);
     if(fh==INVALID_HANDLE_VALUE) return;
     do{
@@ -359,7 +405,7 @@ static void ed_themes_scan_plugin(const char *cfg){
         for(j=0;j<(size_t)ed_nut;j++) if(!strcmp(ED_UT[j].name,id)) dup=1;
         if(dup) continue;
         if(ed_nut>=ED_UTHEMES) break;
-        snprintf(path,sizeof path,"%s\\%s",dir,fd.cFileName);
+        snprintf(path,sizeof path,"%s" ED_S "%s",dir,fd.cFileName);
         if(ed_theme_load_file(path,id,&ED_UT[ed_nut])) ed_nut++;
     }while(FindNextFileA(fh,&fd));
     FindClose(fh);
@@ -382,14 +428,14 @@ static void ed_plug_scan(Editor *e){
       p->enabled=1; p->locked=1; p->cfg[0]=0; }
     ed_plug_dir(e,e->plugdir,sizeof e->plugdir);
     user[0]=0;
-    if(app&&*app) snprintf(user,sizeof user,"%s\\LUC\\plugin",app);
+    if(app&&*app) snprintf(user,sizeof user,"%s" ED_S "LUC" ED_S "plugin",app);
     if(user[0]) ed_plug_scan_dir(e,user);
     if(e->plugdir[0]&&(!user[0]||_stricmp(e->plugdir,user)))
         ed_plug_scan_dir(e,e->plugdir);
     if(GetCurrentDirectoryA(sizeof root,root)){
         size_t n=strlen(root);
         if(n+8<sizeof root){
-            snprintf(root+n,sizeof root-n,"\\plugin");
+            snprintf(root+n,sizeof root-n,ED_S "plugin");
             if(GetFileAttributesA(root)!=INVALID_FILE_ATTRIBUTES&&
                (!user[0]||_stricmp(root,user))&&
                (!e->plugdir[0]||_stricmp(root,e->plugdir)))
@@ -400,7 +446,7 @@ static void ed_plug_scan(Editor *e){
 }
 static int lc_copy_plugin_tree(const char *src,const char *dst,int depth){
     char pat[1200]; WIN32_FIND_DATAA fd; HANDLE fh;
-    if(depth>16||snprintf(pat,sizeof pat,"%s\\*",src)>=(int)sizeof pat) return 0;
+    if(depth>16||snprintf(pat,sizeof pat,"%s" ED_S "*",src)>=(int)sizeof pat) return 0;
     if(!CreateDirectoryA(dst,NULL)&&GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
     fh=FindFirstFileA(pat,&fd);
     if(fh==INVALID_HANDLE_VALUE) return 0;
@@ -408,8 +454,8 @@ static int lc_copy_plugin_tree(const char *src,const char *dst,int depth){
         char from[1200],to[1200];
         if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
         if(fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if(snprintf(from,sizeof from,"%s\\%s",src,fd.cFileName)>=(int)sizeof from||
-           snprintf(to,sizeof to,"%s\\%s",dst,fd.cFileName)>=(int)sizeof to){
+        if(snprintf(from,sizeof from,"%s" ED_S "%s",src,fd.cFileName)>=(int)sizeof from||
+           snprintf(to,sizeof to,"%s" ED_S "%s",dst,fd.cFileName)>=(int)sizeof to){
             FindClose(fh); return 0;
         }
         if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){
@@ -447,12 +493,12 @@ static int lc_install_plugin_cfg(const char *cfg){
         return 0;
     }
     snprintf(source,sizeof source,"%.*s",(int)(slash-full),full);
-    snprintf(root,sizeof root,"%s\\LUC\\plugin",app);
+    snprintf(root,sizeof root,"%s" ED_S "LUC" ED_S "plugin",app);
     if(!luc_make_dirs(root)){
         fprintf(stderr,"lcode: cannot create plugin folder '%s'\n",root);
         return 0;
     }
-    if(snprintf(target,sizeof target,"%s\\%.*s",root,(int)(slash-base),base)>=(int)sizeof target){
+    if(snprintf(target,sizeof target,"%s" ED_S "%.*s",root,(int)(slash-base),base)>=(int)sizeof target){
         fprintf(stderr,"lcode: plugin folder path is too long\n");
         return 0;
     }
@@ -525,35 +571,162 @@ static const char *SUG_BI[]={
 static int ed_is_ident(unsigned char c){
     return (c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_';
 }
+#define ED_SUGMAX 8
 static void ed_sug_add(Editor *e,const char *w,const char *tag){
     int i;
-    if(e->sug_n>=6) return;
+    if(e->sug_n>=ED_SUGMAX) return;
     for(i=0;i<e->sug_n;i++) if(!strcmp(e->sug_items[i],w)) return;
     snprintf(e->sug_items[e->sug_n],sizeof e->sug_items[0],"%s",w);
     snprintf(e->sug_tag[e->sug_n],sizeof e->sug_tag[0],"%s",tag);
     e->sug_n++;
 }
+
+/* ---- live LUC runtime: lcode runs inside luc, so the real global table and the
+   system modules (nums, ...) are right here to complete from ---- */
+static const char *ed_rt_tag(Value v){
+    if(v.t==LT_FUNC||v.t==LT_CFUNC) return "Function";
+    if(v.t==LT_TABLE) return "Module";
+    if(v.t==LT_LIST) return "List";
+    if(v.t==LT_STR) return "Text";
+    if(v.t==LT_NUM) return "Number";
+    return "Value";
+}
+static Table *ed_rt_member(Table *t,const char *name,Value *out){
+    int i;
+    if(!t) return NULL;
+    for(i=0;i<t->ecap;i++){
+        Entry *en=&t->ents[i];
+        if(en->k.t!=LT_STR||en->v.t==LT_NIL) continue;
+        if(!strcmp(AS_STR(en->k)->s,name)){
+            if(out) *out=en->v;
+            return en->v.t==LT_TABLE?AS_TAB(en->v):NULL;
+        }
+    }
+    return NULL;
+}
+static void ed_rt_complete(Editor *e,Table *t,const char *px,size_t pn){
+    int i;
+    if(!t) return;
+    for(i=0;i<t->ecap&&e->sug_n<ED_SUGMAX;i++){
+        Entry *en=&t->ents[i]; const char *nm;
+        if(en->k.t!=LT_STR||en->v.t==LT_NIL) continue;
+        nm=AS_STR(en->k)->s;
+        if(nm[0]=='_'&&px[0]!='_') continue;           /* hide internals */
+        if(!strncmp(nm,px,pn)&&nm[pn]) ed_sug_add(e,nm,ed_rt_tag(en->v));
+    }
+}
+/* The module table `import <name>` gives (system modules are preloaded) */
+static Table *ed_rt_import(const char *name){
+    char key[96]; int i;
+    if(!V.loaded) return NULL;
+    snprintf(key,sizeof key,"system:%s",name);
+    for(i=0;i<V.loaded->ecap;i++){
+        Entry *en=&V.loaded->ents[i];
+        if(en->k.t==LT_STR&&en->v.t==LT_TABLE&&!strcmp(AS_STR(en->k)->s,key)) return AS_TAB(en->v);
+    }
+    return NULL;
+}
+/* `import X` / `import X as Y` lines of this file: imp[i] = module, als[i] = name used */
+static int ed_sug_imports(Editor *e,char imp[][48],char als[][48],int max){
+    size_t i; int n=0;
+    for(i=0;i<e->n&&i<3000&&n<max;i++){
+        const char *b=e->ln[i].b; size_t L=e->ln[i].len, k=0, s0;
+        while(k<L&&(b[k]==' '||b[k]=='\t')) k++;
+        if(L-k<7||strncmp(b+k,"import",6)||(b[k+6]!=' '&&b[k+6]!='\t')) continue;
+        k+=6; while(k<L&&(b[k]==' '||b[k]=='\t'||b[k]=='"'||b[k]=='(')) k++;
+        s0=k; while(k<L&&ed_is_ident((unsigned char)b[k])) k++;
+        if(k==s0||k-s0>=48) continue;
+        memcpy(imp[n],b+s0,k-s0); imp[n][k-s0]=0;
+        snprintf(als[n],48,"%s",imp[n]);
+        while(k<L&&(b[k]==' '||b[k]=='\t'||b[k]=='"'||b[k]==')')) k++;
+        if(L-k>3&&!strncmp(b+k,"as",2)&&(b[k+2]==' '||b[k+2]=='\t')){
+            k+=2; while(k<L&&(b[k]==' '||b[k]=='\t')) k++;
+            s0=k; while(k<L&&ed_is_ident((unsigned char)b[k])) k++;
+            if(k>s0&&k-s0<48){ memcpy(als[n],b+s0,k-s0); als[n][k-s0]=0; }
+        }
+        n++;
+    }
+    return n;
+}
+/* What does `name.` refer to? A global table, an imported module, or a part of one */
+static Table *ed_rt_resolve(Editor *e,const char *name){
+    char imp[16][48], als[16][48]; int n, i; Table *t;
+    if((t=ed_rt_member(V.globals,name,NULL))!=NULL) return t;
+    n=ed_sug_imports(e,imp,als,16);
+    for(i=0;i<n;i++){
+        Table *m=ed_rt_import(imp[i]);
+        if(!strcmp(als[i],name)&&m) return m;
+        if(m&&(t=ed_rt_member(m,name,NULL))!=NULL) return t;   /* import nums -> matrix, random */
+    }
+    return NULL;
+}
+/* Names this file defines: function f / create x / command c / local x */
+static void ed_sug_defs(Editor *e,const char *px,size_t pn){
+    static const char *intro[]={"function","create","command","local","let","def","fn","func","var","const","class",NULL};
+    size_t lo=e->cy>3000?e->cy-3000:0, hi=e->cy+3000<e->n?e->cy+3000:e->n, i;
+    for(i=lo;i<hi&&e->sug_n<ED_SUGMAX;i++){
+        const char *b=e->ln[i].b; size_t L=e->ln[i].len, k=0; int w;
+        while(k<L&&(b[k]==' '||b[k]=='\t')) k++;
+        for(w=0;intro[w];w++){
+            size_t il=strlen(intro[w]), s0;
+            if(L-k<=il||strncmp(b+k,intro[w],il)||(b[k+il]!=' '&&b[k+il]!='\t')) continue;
+            s0=k+il; while(s0<L&&(b[s0]==' '||b[s0]=='\t')) s0++;
+            { size_t s1=s0; char nm[64];
+              while(s1<L&&ed_is_ident((unsigned char)b[s1])) s1++;
+              if(s1==s0||s1-s0>=sizeof nm) break;
+              memcpy(nm,b+s0,s1-s0); nm[s1-s0]=0;
+              if(!strncmp(nm,px,pn)&&strlen(nm)>pn)
+                  ed_sug_add(e,nm,(w==0||w==2||(w>=5&&w<=7))?"Function":(w==10?"Class":"Variable")); }
+            break;
+        }
+    }
+}
 /* Rebuild the list from the identifier before the cursor */
 static void ed_sug_update(Editor *e){
     char *b; size_t k, s, i, j;
+    int is_luc;
     e->sug_on=0; e->sug_n=0; e->sug_sel=0;
     if(!e->path[0]||e->focus!=0) return;
     if(!ed_plug_luc_on(e)) return;
     if(!ed_plug_setting(e,"luc","suggestions",1)) return;
     ed_clamp(e);
+    is_luc=(ed_lang(e->path)==L_LUC||ed_lang(e->path)==L_NONE);
     b=e->ln[e->cy].b; k=e->cx; s=k;
     while(s>0&&ed_is_ident((unsigned char)b[s-1])) s--;
-    if(k-s<1||k-s>=sizeof e->sug_px) return;
+    /* `obj.` with nothing typed yet still lists members */
+    if(k-s<1&&!(is_luc&&k>0&&b[k-1]=='.')) return;
+    if(k-s>=sizeof e->sug_px) return;
     memcpy(e->sug_px,b+s,k-s); e->sug_px[k-s]=0;
+    if(is_luc&&s>0&&b[s-1]=='.'){   /* member completion from the runtime */
+        size_t o=s-1, o0=o; char obj[64];
+        while(o0>0&&ed_is_ident((unsigned char)b[o0-1])) o0--;
+        if(o>o0&&o-o0<sizeof obj){
+            memcpy(obj,b+o0,o-o0); obj[o-o0]=0;
+            ed_rt_complete(e,ed_rt_resolve(e,obj),e->sug_px,k-s);
+        }
+        if(e->sug_n) e->sug_on=1;
+        return;
+    }
+    if(is_luc) ed_sug_defs(e,e->sug_px,k-s);
     for(i=0;SUG_KW[i];i++)
         if(!strncmp(SUG_KW[i],e->sug_px,k-s)&&strcmp(SUG_KW[i],e->sug_px))
             ed_sug_add(e,SUG_KW[i],"Keyword");
+    if(is_luc){
+        char imp[16][48], als[16][48]; int ni=ed_sug_imports(e,imp,als,16), q;
+        ed_rt_complete(e,V.globals,e->sug_px,k-s);
+        for(q=0;q<ni;q++){
+            Table *m=ed_rt_import(imp[q]);
+            if(m&&!strcmp(imp[q],"nums")) ed_rt_complete(e,m,e->sug_px,k-s);   /* nums binds its parts */
+            if(!strncmp(als[q],e->sug_px,k-s)&&strlen(als[q])>k-s) ed_sug_add(e,als[q],"Module");
+        }
+    }
     for(i=0;SUG_BI[i];i++)
         if(!strncmp(SUG_BI[i],e->sug_px,k-s)&&strcmp(SUG_BI[i],e->sug_px))
             ed_sug_add(e,SUG_BI[i],"Function");
-    for(i=0;i<e->n&&e->sug_n<6;i++){
+    { size_t lo=e->cy>1500?e->cy-1500:0, hi=e->cy+1500<e->n?e->cy+1500:e->n;
+    for(i=lo;i<hi&&e->sug_n<ED_SUGMAX;i++){
         char *lb=e->ln[i].b; size_t LL=e->ln[i].len;
-        for(j=0;j<LL&&e->sug_n<6;){
+        for(j=0;j<LL&&e->sug_n<ED_SUGMAX;){
             size_t t=j;
             if(!ed_is_ident((unsigned char)lb[j])){ j++; continue; }
             while(j<LL&&ed_is_ident((unsigned char)lb[j])) j++;
@@ -567,6 +740,7 @@ static void ed_sug_update(Editor *e){
             }
         }
     }
+    }
     if(e->sug_n) e->sug_on=1;
 }
 /* Replace the prefix with the chosen word */
@@ -576,6 +750,7 @@ static void ed_sug_accept(Editor *e){
     if(!e->sug_on||e->sug_sel>=e->sug_n){ e->sug_on=0; return; }
     plen=strlen(e->sug_px);
     if(e->cx<plen){ e->sug_on=0; return; }
+    ed_undo_push(e,0);
     l=&e->ln[e->cy];
     memmove(l->b+e->cx-plen,l->b+e->cx,l->len-e->cx+1);
     l->len-=plen; e->cx-=plen;
@@ -601,8 +776,9 @@ static void ed_sug_geom(Editor *e,int W,int H,int *x0,int *y0,int *w,int *h){
     *x0=ed_code_x(e)+(int)e->numw+(int)dc-(int)e->dleft-(int)plen;
     if(*x0<0) *x0=0;
     if(*x0+bw>W) *x0=W-bw;
-    *y0=(int)(e->cy-e->top+1)+1;   /* 0-indexed row right below the cursor */
-    if(*y0+bh>H-1){ *y0=(int)(e->cy-e->top+1)-bh; if(*y0<1) *y0=1; }
+    { int sr=ed_screen_row(e,e->cy); if(sr<0) sr=0;
+      *y0=sr+1+1;   /* 0-indexed row right below the cursor */
+      if(*y0+bh>H-1){ *y0=sr+1-bh; if(*y0<1) *y0=1; } }
     *w=bw; *h=bh;
 }
 static void ed_sug_draw(Editor *e,int W,int H){

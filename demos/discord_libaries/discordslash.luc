@@ -5,7 +5,7 @@
 
 import discord("bot")
 
-create token = bot.token("TOKEN_HERE")
+create token = "TOKEN_HERE"
 
 create cmd = bot.slash
 cmd.new("hi", "gobal")

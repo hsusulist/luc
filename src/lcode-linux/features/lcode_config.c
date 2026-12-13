@@ -3,9 +3,9 @@ static void ed_cfg_path(char *out,size_t cap){
     char base[1024]; DWORD n;
     out[0]=0;
     n=GetEnvironmentVariableA("APPDATA",base,sizeof base);
-    if(n>0&&n<sizeof base){ snprintf(out,cap,"%s\\LUC\\lcode.cfg",base); return; }
+    if(n>0&&n<sizeof base){ snprintf(out,cap,"%s/LUC/lcode.cfg",base); return; }
     n=GetEnvironmentVariableA("USERPROFILE",base,sizeof base);
-    if(n>0&&n<sizeof base) snprintf(out,cap,"%s\\.lcode.cfg",base);
+    if(n>0&&n<sizeof base) snprintf(out,cap,"%s/.lcode.cfg",base);
 }
 static void ed_cfg_split(char *line,char *key,size_t kcap,char *val,size_t vcap){
     char *eq=strchr(line,'=');
@@ -258,11 +258,11 @@ static void ed_plug_dir(Editor *e,char *out,size_t cap){
         while(k>0&&exe[k-1]!='\\'&&exe[k-1]!='/') k--;
         if(k>0&&k+8<cap){
             memcpy(out,exe,k); out[k]=0;
-            snprintf(out+k,cap-k,"\\plugin");
+            snprintf(out+k,cap-k,"/plugin");
             if(GetFileAttributesA(out)!=INVALID_FILE_ATTRIBUTES) return;
         }
     }
-    snprintf(out,cap,".\\plugin");
+    snprintf(out,cap,"./plugin");
     if(GetFileAttributesA(out)==INVALID_FILE_ATTRIBUTES) out[0]=0;
     (void)e;
 }
@@ -307,16 +307,15 @@ static void ed_plug_cfg_read(const char *path,Plug *p){
 static void ed_plug_scan_dir(Editor *e,const char *plugdir){
     char pat[1120]; WIN32_FIND_DATAA fd; HANDLE fh;
     if(!plugdir[0]) return;
-    snprintf(pat,sizeof pat,"%s\\*",plugdir);
+    snprintf(pat,sizeof pat,"%s/*",plugdir);
     fh=FindFirstFileA(pat,&fd);
     if(fh==INVALID_HANDLE_VALUE) return;
     do{
         char sub[1120], cfg[1200];
-        size_t j;
         if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
         if(!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) continue;
-        snprintf(sub,sizeof sub,"%s\\%s",plugdir,fd.cFileName);
-        snprintf(cfg,sizeof cfg,"%s\\plugin.cfg",sub);
+        snprintf(sub,sizeof sub,"%s/%s",plugdir,fd.cFileName);
+        snprintf(cfg,sizeof cfg,"%s/plugin.cfg",sub);
         if(GetFileAttributesA(cfg)==INVALID_FILE_ATTRIBUTES) continue;
         /* same name overrides (e.g. plugin/luc tunes the built-in) */
         { Plug tmp; size_t j;
@@ -337,6 +336,42 @@ static void ed_plug_scan_dir(Editor *e,const char *plugdir){
     }while(FindNextFileA(fh,&fd));
     FindClose(fh);
 }
+/* Plugin themes: every enabled plugin folder may hold *.theme files (id = file name) */
+static void ed_themes_scan_plugin(const char *cfg){
+    char dir[1100],pat[1200]; WIN32_FIND_DATAA fd; HANDLE fh; size_t n;
+    snprintf(dir,sizeof dir,"%s",cfg);
+    n=strlen(dir);
+    while(n>0&&dir[n-1]!='\\'&&dir[n-1]!='/') n--;
+    if(n==0) return;
+    dir[n-1]=0;
+    snprintf(pat,sizeof pat,"%s/*.theme",dir);
+    fh=FindFirstFileA(pat,&fd);
+    if(fh==INVALID_HANDLE_VALUE) return;
+    do{
+        char path[1300],id[32]; size_t L=strlen(fd.cFileName),j; int ok=1,dup=0;
+        if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) continue;
+        if(L<7||L-6>=sizeof id||_stricmp(fd.cFileName+L-6,".theme")) continue;
+        memcpy(id,fd.cFileName,L-6); id[L-6]=0;
+        for(j=0;id[j];j++)
+            if(!(isalnum((unsigned char)id[j])||id[j]=='-'||id[j]=='_')) ok=0;
+        if(!ok) continue;
+        for(j=0;j<ED_NTHEMES;j++) if(!strcmp(THEMES[j].name,id)) dup=1;
+        for(j=0;j<(size_t)ed_nut;j++) if(!strcmp(ED_UT[j].name,id)) dup=1;
+        if(dup) continue;
+        if(ed_nut>=ED_UTHEMES) break;
+        snprintf(path,sizeof path,"%s/%s",dir,fd.cFileName);
+        if(ed_theme_load_file(path,id,&ED_UT[ed_nut])) ed_nut++;
+    }while(FindNextFileA(fh,&fd));
+    FindClose(fh);
+}
+/* Rebuild the plugin theme list; keep the current theme if it still exists */
+static void ed_themes_reload(Editor *e){
+    int i;
+    ed_nut=0;
+    for(i=0;i<e->nplugs;i++)
+        if(e->plugs[i].enabled&&e->plugs[i].cfg[0]) ed_themes_scan_plugin(e->plugs[i].cfg);
+    if(!ed_theme_apply(ed_theme_cur)) ed_theme_apply("dark");
+}
 static void ed_plug_scan(Editor *e){
     char user[1024],root[1024]; const char *app=getenv("APPDATA");
     e->nplugs=0; e->plug_sel=0; e->plug_top=0;
@@ -347,24 +382,25 @@ static void ed_plug_scan(Editor *e){
       p->enabled=1; p->locked=1; p->cfg[0]=0; }
     ed_plug_dir(e,e->plugdir,sizeof e->plugdir);
     user[0]=0;
-    if(app&&*app) snprintf(user,sizeof user,"%s\\LUC\\plugin",app);
+    if(app&&*app) snprintf(user,sizeof user,"%s/LUC/plugin",app);
     if(user[0]) ed_plug_scan_dir(e,user);
     if(e->plugdir[0]&&(!user[0]||_stricmp(e->plugdir,user)))
         ed_plug_scan_dir(e,e->plugdir);
     if(GetCurrentDirectoryA(sizeof root,root)){
         size_t n=strlen(root);
         if(n+8<sizeof root){
-            snprintf(root+n,sizeof root-n,"\\plugin");
+            snprintf(root+n,sizeof root-n,"/plugin");
             if(GetFileAttributesA(root)!=INVALID_FILE_ATTRIBUTES&&
                (!user[0]||_stricmp(root,user))&&
                (!e->plugdir[0]||_stricmp(root,e->plugdir)))
                 ed_plug_scan_dir(e,root);
         }
     }
+    ed_themes_reload(e);
 }
 static int lc_copy_plugin_tree(const char *src,const char *dst,int depth){
     char pat[1200]; WIN32_FIND_DATAA fd; HANDLE fh;
-    if(depth>16||snprintf(pat,sizeof pat,"%s\\*",src)>=(int)sizeof pat) return 0;
+    if(depth>16||snprintf(pat,sizeof pat,"%s/*",src)>=(int)sizeof pat) return 0;
     if(!CreateDirectoryA(dst,NULL)&&GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
     fh=FindFirstFileA(pat,&fd);
     if(fh==INVALID_HANDLE_VALUE) return 0;
@@ -372,8 +408,8 @@ static int lc_copy_plugin_tree(const char *src,const char *dst,int depth){
         char from[1200],to[1200];
         if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
         if(fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if(snprintf(from,sizeof from,"%s\\%s",src,fd.cFileName)>=(int)sizeof from||
-           snprintf(to,sizeof to,"%s\\%s",dst,fd.cFileName)>=(int)sizeof to){
+        if(snprintf(from,sizeof from,"%s/%s",src,fd.cFileName)>=(int)sizeof from||
+           snprintf(to,sizeof to,"%s/%s",dst,fd.cFileName)>=(int)sizeof to){
             FindClose(fh); return 0;
         }
         if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){
@@ -411,12 +447,12 @@ static int lc_install_plugin_cfg(const char *cfg){
         return 0;
     }
     snprintf(source,sizeof source,"%.*s",(int)(slash-full),full);
-    snprintf(root,sizeof root,"%s\\LUC\\plugin",app);
+    snprintf(root,sizeof root,"%s/LUC/plugin",app);
     if(!luc_make_dirs(root)){
         fprintf(stderr,"lcode: cannot create plugin folder '%s'\n",root);
         return 0;
     }
-    if(snprintf(target,sizeof target,"%s\\%.*s",root,(int)(slash-base),base)>=(int)sizeof target){
+    if(snprintf(target,sizeof target,"%s/%.*s",root,(int)(slash-base),base)>=(int)sizeof target){
         fprintf(stderr,"lcode: plugin folder path is too long\n");
         return 0;
     }
@@ -435,6 +471,7 @@ static int ed_plug_luc_on(Editor *e){
     return 1;
 }
 static void ed_plug_write(Editor *e,int i){
+    ed_themes_reload(e);   /* enabling/disabling a plugin adds/removes its themes */
     /* Rewrite cfg but keep unknown lines (incl. setting.* we don't own here) */
     char lines[32][256]; int nl=0, k;
     FILE *f;
@@ -498,13 +535,13 @@ static void ed_sug_add(Editor *e,const char *w,const char *tag){
 }
 /* Rebuild the list from the identifier before the cursor */
 static void ed_sug_update(Editor *e){
-    char *b; size_t L, k, s, i, j;
+    char *b; size_t k, s, i, j;
     e->sug_on=0; e->sug_n=0; e->sug_sel=0;
     if(!e->path[0]||e->focus!=0) return;
     if(!ed_plug_luc_on(e)) return;
     if(!ed_plug_setting(e,"luc","suggestions",1)) return;
     ed_clamp(e);
-    b=e->ln[e->cy].b; L=e->ln[e->cy].len; k=e->cx; s=k;
+    b=e->ln[e->cy].b; k=e->cx; s=k;
     while(s>0&&ed_is_ident((unsigned char)b[s-1])) s--;
     if(k-s<1||k-s>=sizeof e->sug_px) return;
     memcpy(e->sug_px,b+s,k-s); e->sug_px[k-s]=0;
@@ -575,15 +612,16 @@ static void ed_sug_draw(Editor *e,int W,int H){
     for(i=0;i<e->sug_n&&i<bh;i++){
         int yy=y0+i;
         printf("\x1b[%d;%dH",yy+1,x0+1);
-        if(i==e->sug_sel) printf("\x1b[48;2;0;120;215m\x1b[97m");
-        else printf("\x1b[48;2;28;28;28m\x1b[97m");
+        if(i==e->sug_sel) fputs(EC_X[XI_ACC],stdout);
+        else printf("%s%s",EC_X[XI_POP],EC_X[XI_MFG]);
         fputc(' ',stdout);
-        if(!strcmp(e->sug_tag[i],"Keyword")) printf("\x1b[38;2;197;134;192m");
-        else if(!strcmp(e->sug_tag[i],"Function")) printf("\x1b[38;2;220;220;170m");
-        else printf("\x1b[38;2;150;150;150m");
+        /* tag colors follow the theme's syntax colors (keyword / function) */
+        if(!strcmp(e->sug_tag[i],"Keyword")) printf("\x1b[%sm",EC_SEQ[1]);
+        else if(!strcmp(e->sug_tag[i],"Function")) printf("\x1b[%sm",EC_SEQ[5]);
+        else fputs(EC_X[XI_MDIM],stdout);
         fputs("\xe2\x97\x8f ",stdout);
-        if(i==e->sug_sel) printf("\x1b[48;2;0;120;215m\x1b[97m");
-        else printf("\x1b[48;2;28;28;28m\x1b[97m");
+        if(i==e->sug_sel) fputs(EC_X[XI_ACC],stdout);
+        else printf("%s%s",EC_X[XI_POP],EC_X[XI_MFG]);
         { int k2, L=(int)strlen(e->sug_items[i]), maxl=bw-3;
           if(maxl<1) maxl=1;
           for(k2=0;k2<L&&k2<maxl;k2++) fputc(e->sug_items[i][k2],stdout);

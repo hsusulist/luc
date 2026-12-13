@@ -166,6 +166,10 @@ static void tr(int a,int b){
             oput(SRC+i,j-i); i=j; continue;
         }
         if(c=='~'&&i+1<b&&SRC[i+1]=='='){ oputs("!="); i+=2; continue; }
+        if(c=='.'&&i+1<b&&SRC[i+1]=='.'){                  /* Lua '..' -> LUC '+#' ('...' stays) */
+            if(i+2<b&&SRC[i+2]=='.'){ oputs("..."); i+=3; continue; }
+            oputs("+#"); i+=2; continue;
+        }
         if(c=='#'){ i=len_transform(i,b); continue; }
         if(c=='{'){ i=table_transform(i,b); continue; }
         if(isw(c)){

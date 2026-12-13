@@ -216,20 +216,18 @@ static void ed_git_draw(Editor *e,int W,int H){
     cx0=x0+3+ED_GITW;
     e->git_cur_x=0; e->git_cur_y=0;
     /* top border + header */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x8c",y0+1,x0+1,EC_X[XI_MODB],TH_TDIM);
-    for(k=0;k<bw-2;k++) fputs("\xe2\x94\x80",stdout);
-    printf("\xe2\x94\x90\x1b[0m");
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",y0+2,x0+1,EC_X[XI_PAN],EC_X[XI_MFG]);
+    /* no outer frame line (LCode modals are borderless) */
+    printf("\x1b[%d;%dH%s %s%s",y0+2,x0+1,EC_X[XI_MODF],EC_X[XI_PAN],EC_X[XI_MFG]);
     { char hb[160]; int L;
       if(e->git_branch[0]) snprintf(hb,sizeof hb," git  %s",e->git_branch);
       else snprintf(hb,sizeof hb," git");
       L=(int)strlen(hb); if(L>bw-2) L=bw-2;
       fwrite(hb,1,(size_t)L,stdout);
       for(k=L;k<bw-2;k++) fputc(' ',stdout); }
-    printf("%s%s\xe2\x94\x82\x1b[0m",EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[0m");
     for(i=0;i<rows;i++){
         int yy=y0+3+i;
-        printf("\x1b[%d;%dH%s%s\xe2\x94\x82",yy,x0+1,EC_X[XI_MODB],TH_TDIM);
+        printf("\x1b[%d;%dH%s %s%s",yy,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM);
         if(i<ED_GIT_NTABS){
             int cur=(i==e->git_tab);
             if(cur) fputs(e->git_left?EC_X[XI_ACC]:EC_X[XI_ACCDIM],stdout);
@@ -310,10 +308,9 @@ static void ed_git_draw(Editor *e,int W,int H){
             fputs(EC_X[XI_MOD],stdout);
             for(k=0;k<cw;k++) fputc(' ',stdout);
         }
-        printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",yy,x0+bw,EC_X[XI_MODB],TH_TDIM);
     }
     /* footer (result of the last action, else a key hint) + bottom border */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82%s%s",y0+3+rows,x0+1,EC_X[XI_MODB],TH_TDIM,EC_X[XI_MODF],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s%s%s",y0+3+rows,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM,EC_X[XI_MODF],TH_TDIM);
     { const char *hint; char buf[200]; int used, kk;
       if(e->git_note[0]){ snprintf(buf,sizeof buf," %s",e->git_note); hint=buf; }
       else if(e->git_edit) hint=" Enter done  Esc stop typing";
@@ -321,10 +318,7 @@ static void ed_git_draw(Editor *e,int W,int H){
       used=(int)strlen(hint); if(used>bw-2) used=bw-2;
       fwrite(hint,1,(size_t)used,stdout);
       for(kk=used;kk<bw-2;kk++) fputc(' ',stdout); }
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",y0+3+rows,x0+bw,EC_X[XI_MODB],TH_TDIM);
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x94",y0+4+rows,x0+1,EC_X[XI_MODB],TH_TDIM);
-    for(k=0;k<bw-2;k++) fputs("\xe2\x94\x80",stdout);
-    printf("\xe2\x94\x98\x1b[0m");
+    /* no outer frame line (LCode modals are borderless) */
     if(e->git_edit&&e->git_cur_x>0)
         printf("\x1b[%d;%dH\x1b[?25h",e->git_cur_y,e->git_cur_x);
 }

@@ -1,4 +1,4 @@
-/* Bottom shell: powershell when present, else COMSPEC; output goes to the log panel */
+/* Bottom shell: /bin/sh (popen); output goes to the log panel */
 static void ed_console_raw(void){
     /* Child shells clobber console mode on exit (mouse dies, keys live).
        Re-assert editor mode from whatever is currently set. */
@@ -78,7 +78,10 @@ static void ed_run_current(Editor *e){
     if(n==0||n>=sizeof exe){ snprintf(e->status,sizeof e->status,"cannot locate luc executable"); return; }
     e->log_expand=1; e->log_scroll=0; e->show_panel=1;
     ed_log(e,"$ luc %s",e->path);
-    snprintf(cmd,sizeof cmd,"\"\"%s\" \"%s\" 2>&1 <NUL\"",exe,e->path);
+    { char qe[1100], qp[1100];
+      if(!ed_git_quote(qe,sizeof qe,exe)||!ed_git_quote(qp,sizeof qp,e->path)){
+          snprintf(e->status,sizeof e->status,"run: path is too long"); return; }
+      snprintf(cmd,sizeof cmd,"%s %s 2>&1 </dev/null",qe,qp); }
     GetCurrentDirectoryA(sizeof back,back);
     if(e->exdir[0]) SetCurrentDirectoryA(e->exdir);
     p=_popen(cmd,"r");
@@ -129,6 +132,7 @@ static void ed_cmd_run(Editor *e,const char *cmd){
     if(!strncmp(cmd,"git",3)&&(cmd[3]==0||cmd[3]==' '||cmd[3]=='\t')){
         const char *a=cmd+3,*message=NULL; char action[32]="status";
         while(*a==' '||*a=='\t') a++;
+        if(!*a){ ed_git_open(e); return; }   /* plain :git opens the Commit / Sync window */
         if(*a){
             size_t n=0;
             while(a[n]&&a[n]!=' '&&a[n]!='\t'&&n+1<sizeof action){ action[n]=a[n]; n++; }
@@ -210,12 +214,13 @@ static void ed_cmd_run(Editor *e,const char *cmd){
         ed_log(e,":plugin - plugin list (Enter toggles)");
         ed_log(e,":setting - settings (Appearance, Keybinds, plugins)");
         ed_log(e,":keybind - keybind settings");
-        ed_log(e,":theme [dark|light] - editor colors");
+        ed_log(e,":theme [name] - editor colors (dark, light, plus plugin themes)");
         ed_log(e,":find [text] - find in the open file (Ctrl+F)");
         ed_log(e,":ff [text] - find files by name");
         ed_log(e,":pf / :pfind - search all project files (Ctrl+Shift+F)");
         ed_log(e,":replace old => new - preview and replace throughout project (F4 twice)");
-        ed_log(e,":git [status|diff|stage|commit <message>] - basic Git actions");
+        ed_log(e,":git - Git window (Commit tab, Sync tab with Pull/Push)");
+        ed_log(e,":git [status|diff|stage|commit <message>] - Git actions printed here");
         ed_log(e,":run - run the current file (F5)");
         ed_log(e,"Ctrl+Tab / Ctrl+Shift+Tab - switch open file tabs");
         ed_log(e,"Ctrl+X/C/V - cut, copy, paste selected code");
@@ -227,10 +232,12 @@ static void ed_cmd_run(Editor *e,const char *cmd){
     }
     if(!strncmp(cmd,"theme",5)&&(cmd[5]==0||cmd[5]==' '||cmd[5]=='\t')){
         const char *a=cmd+5;
+        char names[256];
         while(*a==' '||*a=='\t') a++;
-        if(!*a){ ed_log(e,"theme: %s (dark|light)",ed_theme_cur); return; }
+        ed_theme_names(names,sizeof names);
+        if(!*a){ ed_log(e,"theme: %s (%s)",ed_theme_cur,names); return; }
         if(ed_theme_apply(a)){ ed_cfg_save(e); ed_log(e,"theme: %s",ed_theme_cur); }
-        else ed_log(e,"theme: unknown '%s' (dark|light)",a);
+        else ed_log(e,"theme: unknown '%s' (%s)",a,names);
         return;
     }
     ed_log(e,"unknown command ':%s' (try :help)",cmd);
@@ -262,8 +269,8 @@ static void ed_shell_run(Editor *e){
     e->log_expand=1; e->log_scroll=0;   /* open the 3-row view for the output */
     ed_console_raw();   /* heal mode in case it was already clobbered */
     /* <NUL stdin: interactive programs get EOF instead of stealing keys */
-    if(ed_shell_has_ps()) snprintf(cmd,sizeof cmd,"powershell -NoProfile -NonInteractive -Command %s 2>&1 <NUL",line);
-    else snprintf(cmd,sizeof cmd,"cmd.exe /C %s 2>&1 <NUL",line);
+    (void)ed_shell_has_ps;
+    snprintf(cmd,sizeof cmd,"{ %s\n} 2>&1 </dev/null",line);
     /* Run inside the open folder so relative paths (luc core.luc) work */
     { char back[1024];
       GetCurrentDirectoryA(sizeof back,back);

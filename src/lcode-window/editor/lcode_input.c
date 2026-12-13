@@ -31,15 +31,16 @@ static int ed_indent_has_word(const char *s,const char *word){
 static int ed_indent_hash_comment(int lang){
     return lang==L_PY||lang==L_SH||lang==L_PS||lang==L_RUBY||lang==L_PERL||
            lang==L_R||lang==L_YAML||lang==L_TOML||lang==L_INI||
-           lang==L_DOCKER||lang==L_MAKE;
+           lang==L_DOCKER||lang==L_MAKE||lang==L_NIM||lang==L_ELIXIR||lang==L_JULIA||lang==L_GRAPHQL;
 }
 static int ed_indent_dash_comment(int lang){
-    return lang==L_LUC||lang==L_LUA||lang==L_SQL;
+    return lang==L_LUC||lang==L_LUA||lang==L_SQL||lang==L_HASKELL;
 }
 static int ed_indent_slash_comment(int lang){
     return lang==L_C||lang==L_JS||lang==L_JAVA||lang==L_GO||lang==L_RUST||
            lang==L_CS||lang==L_KOTLIN||lang==L_SWIFT||lang==L_DART||
-           lang==L_SCALA||lang==L_PHP||lang==L_CSS||lang==L_HCL;
+           lang==L_SCALA||lang==L_PHP||lang==L_CSS||lang==L_HCL||
+           lang==L_ZIG||lang==L_ODIN||lang==L_PROTO;
 }
 static void ed_indent_strip_comment(char *s,int lang){
     int quote=0,escape=0;
@@ -231,6 +232,198 @@ static void ed_newline_smart(Editor *e){
 }
 
 /* Keyboard: 1 quits editor */
+/* ---- Auto-close brackets and quotes -------------------------------------------------
+   Typing ( [ { " ' ` also inserts the partner and leaves the cursor between them.
+   Typing the partner when it is already next to the cursor just steps over it.
+   Backspace between an empty pair removes both; Enter between () or [] opens the pair
+   onto its own lines. With a selection, the opener wraps it. Settings: "Auto-close". */
+static char ed_pair_close(int ch){
+    switch(ch){
+        case '(': return ')'; case '[': return ']'; case '{': return '}';
+        case '"': return '"'; case '\'': return '\''; case '`': return '`';
+    }
+    return 0;
+}
+static int ed_pair_wordch(int c){
+    return (c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c>=0x80;
+}
+/* 1 when the quote char q is already open at column cx (odd count, skipping \x escapes) */
+static int ed_pair_in_quote(const char *b,size_t cx,char q){
+    size_t i; int open=0;
+    for(i=0;i<cx;i++){
+        if(b[i]=='\\'){ i++; continue; }
+        if(b[i]==q) open=!open;
+    }
+    return open;
+}
+static void ed_pair_put(Editor *e,size_t y,size_t x,char c){
+    EdLine *l=&e->ln[y];
+    ed_line_reserve(l,1);
+    memmove(l->b+x+1,l->b+x,l->len-x+1);
+    l->b[x]=c; l->len++;
+}
+/* returns 1 when the key was handled here */
+static int ed_autoclose_type(Editor *e,unsigned long ch){
+    EdLine *l;
+    char cl,next,prev;
+    int quote;
+    if(!e->opt_autoclose||e->is_binary||ch>127) return 0;
+    ed_clamp(e);
+    cl=ed_pair_close((int)ch);
+    quote=(ch=='"'||ch=='\''||ch=='`');
+    /* a selection: wrap it, keep the inside selected */
+    if(cl&&!ed_sel_empty(e)){
+        size_t sy,sx,ey,ex;
+        ed_sel_norm(e,&sy,&sx,&ey,&ex);
+        ed_undo_push(e,0);
+        ed_pair_put(e,ey,ex,cl);
+        ed_pair_put(e,sy,sx,(char)ch);
+        if(sy==ey) ex++;
+        e->sel_on=1; e->sel_ay=sy; e->sel_ax=sx+1;
+        e->cy=ey; e->cx=ex;
+        e->dirty=1; ed_note_edit(e); e->diag_pending=1; e->recovery_pending=1; e->status[0]=0;
+        return 1;
+    }
+    if(e->sel_on&&!ed_sel_empty(e)) return 0;
+    l=&e->ln[e->cy];
+    next=e->cx<l->len?l->b[e->cx]:0;
+    prev=e->cx>0?l->b[e->cx-1]:0;
+    /* the partner is already there: step over it */
+    if((ch==')'||ch==']'||ch=='}'||quote)&&next==(char)ch){
+        if(!quote||ed_pair_in_quote(l->b,e->cx,(char)ch)){
+            e->sel_on=0; e->cx++; e->status[0]=0;
+            return 1;
+        }
+    }
+    if(!cl) return 0;
+    /* only pair in front of nothing, space or a closing char (so "x" + ( in "abc" stays single) */
+    if(next&&!(next==' '||next=='\t'||next==')'||next==']'||next=='}'||next==','||next==';'||next==':'))
+        return 0;
+    if(quote){
+        if(ed_pair_wordch((unsigned char)prev)) return 0;     /* don't, it's, x' */
+        if(prev==(char)ch) return 0;                          /* """ docstrings */
+        if(ed_pair_in_quote(l->b,e->cx,(char)ch)) return 0;   /* closing an open string */
+    }
+    { char two[2]; two[0]=(char)ch; two[1]=cl;
+      ed_insert_bytes(e,two,2);
+      if(e->cx>0) e->cx--; }
+    return 1;
+}
+/* Backspace right after an opener whose partner follows: remove both */
+static int ed_autoclose_backspace(Editor *e){
+    EdLine *l;
+    if(!e->opt_autoclose||e->is_binary||!ed_sel_empty(e)) return 0;
+    ed_clamp(e);
+    l=&e->ln[e->cy];
+    if(e->cx==0||e->cx>=l->len) return 0;
+    if(ed_pair_close((unsigned char)l->b[e->cx-1])!=l->b[e->cx]) return 0;
+    ed_undo_push(e,1);
+    e->sel_on=0;
+    memmove(l->b+e->cx-1,l->b+e->cx+1,l->len-e->cx);
+    l->len-=2; e->cx--;
+    e->dirty=1; ed_note_edit(e); e->diag_pending=1; e->recovery_pending=1; e->status[0]=0;
+    return 1;
+}
+/* Enter between ( ) or [ ]: put the inside on its own indented line */
+static int ed_autoclose_enter(Editor *e){
+    EdLine *l;
+    size_t base=0,n,k;
+    char *s;
+    if(!e->opt_autoclose||e->is_binary||!ed_sel_empty(e)) return 0;
+    ed_clamp(e);
+    l=&e->ln[e->cy];
+    if(e->cx==0||e->cx>=l->len) return 0;
+    if(!((l->b[e->cx-1]=='('&&l->b[e->cx]==')')||(l->b[e->cx-1]=='['&&l->b[e->cx]==']'))) return 0;
+    while(base<l->len&&(l->b[base]==' '||l->b[base]=='\t')) base++;
+    n=1+base+4+1+base;
+    s=(char*)lmalloc(n+1);
+    k=0;
+    s[k++]='\n'; memcpy(s+k,l->b,base); k+=base; memcpy(s+k,"    ",4); k+=4;
+    s[k++]='\n'; memcpy(s+k,l->b,base); k+=base; s[k]=0;
+    ed_insert_bytes(e,s,n);
+    free(s);
+    if(e->cy>0){ e->cy--; e->cx=base+4; }
+    return 1;
+}
+
+/* ---- Paste that arrives as typing ----------------------------------------------------
+   Windows Terminal and the console turn Ctrl+V / right-click paste into one key event per
+   character, so it looked like very fast typing: each Enter auto-indented on top of the
+   pasted indentation and added an 'end', each '(' added a ')'. Nobody types with several
+   keys already waiting, so such a burst is gathered and pasted as text instead. */
+static int ed_burst_char(const KEY_EVENT_RECORD *k){
+    WCHAR c=k->uChar.UnicodeChar;
+    int ctrl=(k->dwControlKeyState&(LEFT_CTRL_PRESSED|RIGHT_CTRL_PRESSED))!=0;
+    int alt=(k->dwControlKeyState&(LEFT_ALT_PRESSED|RIGHT_ALT_PRESSED))!=0;
+    if(!k->bKeyDown||c==0) return 0;
+    if(c>=32) return !(ctrl&&!alt&&c<127&&k->wVirtualKeyCode>='A'&&k->wVirtualKeyCode<='Z');
+    return c==13||c==10||c==9;
+}
+static int ed_burst_starts(Editor *e,HANDLE hin,const KEY_EVENT_RECORD *k){
+    INPUT_RECORD r[32]; DWORD got=0,i; int chars=0;
+    if(e->focus!=0||e->fnd_on||e->pf_on||e->find_bar||e->is_binary) return 0;
+    if(!ed_burst_char(k)) return 0;
+    if(!PeekConsoleInputW(hin,r,32,&got)) return 0;
+    for(i=0;i<got;i++)
+        if(r[i].EventType==KEY_EVENT&&ed_burst_char(&r[i].Event.KeyEvent)) chars++;
+    return chars>=4;
+}
+static void ed_burst_put(char **b,size_t *n,size_t *cap,unsigned long cp){
+    if(*n+5>*cap){ *cap=*cap*2+64; *b=(char*)lrealloc(*b,*cap); }
+    if(cp<0x80) (*b)[(*n)++]=(char)cp;
+    else if(cp<0x800){ (*b)[(*n)++]=(char)(0xC0|(cp>>6)); (*b)[(*n)++]=(char)(0x80|(cp&63)); }
+    else if(cp<0x10000){ (*b)[(*n)++]=(char)(0xE0|(cp>>12)); (*b)[(*n)++]=(char)(0x80|((cp>>6)&63)); (*b)[(*n)++]=(char)(0x80|(cp&63)); }
+    else { (*b)[(*n)++]=(char)(0xF0|(cp>>18)); (*b)[(*n)++]=(char)(0x80|((cp>>12)&63));
+           (*b)[(*n)++]=(char)(0x80|((cp>>6)&63)); (*b)[(*n)++]=(char)(0x80|(cp&63)); }
+}
+/* one UTF-16 unit of pasted text; *hi carries a pending high surrogate, *cr the last was \r */
+static void ed_burst_add(char **b,size_t *n,size_t *cap,WCHAR c,WCHAR *hi,int *cr){
+    if(c==10&&*cr){ *cr=0; return; }             /* \r\n: one line break */
+    *cr=(c==13);
+    if(c==13||c==10){ ed_burst_put(b,n,cap,'\n'); *hi=0; return; }
+    if(c>=0xD800&&c<=0xDBFF){ *hi=c; return; }
+    if(c>=0xDC00&&c<=0xDFFF&&*hi){ ed_burst_put(b,n,cap,0x10000UL+(((unsigned long)(*hi-0xD800))<<10)+(unsigned long)(c-0xDC00)); *hi=0; return; }
+    *hi=0; ed_burst_put(b,n,cap,(unsigned long)c);
+}
+static void ed_paste_burst(Editor *e,HANDLE hin,WCHAR first){
+    size_t cap=4096,n=0; char *b=(char*)lmalloc(cap);
+    WCHAR hi=0; int cr=0, idle=0;
+    ed_burst_add(&b,&n,&cap,first,&hi,&cr);
+    for(;;){
+        INPUT_RECORD r[128]; DWORD got=0,i,take=0; int stop=0;
+        if(!PeekConsoleInputW(hin,r,128,&got)) break;
+        if(got==0){
+            /* the terminal can hand a long paste over in pieces */
+            if(++idle>2||WaitForSingleObject(hin,25)!=WAIT_OBJECT_0) break;
+            continue;
+        }
+        idle=0;
+        for(i=0;i<got&&!stop;i++){
+            const KEY_EVENT_RECORD *k;
+            if(r[i].EventType!=KEY_EVENT){ stop=1; break; }
+            k=&r[i].Event.KeyEvent;
+            if(!k->bKeyDown){
+                /* console paste of a non-keyboard letter: Alt+numpad, the letter rides on Alt's key-up */
+                if(k->wVirtualKeyCode==VK_MENU&&k->uChar.UnicodeChar) ed_burst_add(&b,&n,&cap,k->uChar.UnicodeChar,&hi,&cr);
+                take++; continue;
+            }
+            if(k->uChar.UnicodeChar==0){
+                WORD vk=k->wVirtualKeyCode;
+                if(vk==VK_SHIFT||vk==VK_CONTROL||vk==VK_MENU||(vk>=VK_NUMPAD0&&vk<=VK_NUMPAD9)){ take++; continue; }
+                stop=1; break;
+            }
+            if(!ed_burst_char(k)){ stop=1; break; }
+            ed_burst_add(&b,&n,&cap,k->uChar.UnicodeChar,&hi,&cr);
+            take++;
+        }
+        if(take){ INPUT_RECORD junk[128]; DWORD g2=0; ReadConsoleInputW(hin,junk,take,&g2); }
+        if(stop) break;
+    }
+    ed_paste_text(e,b,n);
+    e->sug_on=0; e->surr_hi=0;
+    free(b);
+}
+
 static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
     int ctrl=(ctl&(LEFT_CTRL_PRESSED|RIGHT_CTRL_PRESSED))!=0;
     int alt=(ctl&(LEFT_ALT_PRESSED|RIGHT_ALT_PRESSED))!=0;
@@ -242,6 +435,7 @@ static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
     if(ctrl&&vk==VK_TAB){ ed_tab_cycle(e,shift?-1:1); return 0; }
     if(ed_bind_match(e,KB_PFIND,vk,ctl)){ ed_pfind_open(e); return 0; }
     if(e->find_bar) return ed_find_key(e,vk,ch,ctl);
+    if(vk==VK_F5&&(ctl&SHIFT_PRESSED)&&e->job_on){ ed_job_stop(e); return 0; }
     if(ed_bind_match(e,KB_RUN,vk,ctl)){ ed_run_current(e); return 0; }
     if(ed_bind_match(e,KB_NEXT_ERR,vk,ctl)){ ed_diag_jump(e,shift?-1:1); return 0; }
     if(ed_bind_match(e,KB_TERM,vk,ctl)){
@@ -261,6 +455,10 @@ static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
     }
     if(ed_bind_match(e,KB_FIND,vk,ctl)){ ed_find_open(e); return 0; }
     if(e->focus==2) return ed_shell_key(e,vk,ch,ctl);   /* bottom shell owns keys */
+    if(alt&&!ctrl&&e->focus==0&&ch==0&&(vk==VK_UP||vk==VK_DOWN)){
+        e->goal_ok=0; e->sug_on=0;
+        ed_move_lines(e,vk==VK_UP?-1:1); return 0;
+    }
     if(alt&&!ctrl) return 0;   /* Ignore menu keys */
     if(ed_bind_match(e,KB_EXPLORER,vk,ctl)){ e->show_ex=!e->show_ex; if(!e->show_ex) e->focus=0; ed_cfg_save(e); return 0; }
     if(e->focus==1){
@@ -284,12 +482,13 @@ static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
               for(p=b;*p;p++) if(*p=='\\'||*p=='/') l=p;
               snprintf(base,sizeof base,"%s",l?l+1:b);
               ed_unique(cand,sizeof cand,dir,base,e->fcb_dir);
-              snprintf(dest,sizeof dest,"%s\\%s",dir,cand);
+              snprintf(dest,sizeof dest,"%s" ED_S "%s",dir,cand);
               if(ed_copy_tree(e->fcb,dest,0)){ ex_reveal(e,dest); snprintf(e->status,sizeof e->status,"pasted '%s'",cand); }
               else snprintf(e->status,sizeof e->status,"paste failed"); }
             return 0;
         }
         if(ch==0){
+            e->ex_detached=0;   /* keyboard in the explorer: show the selection again */
             if(vk==VK_UP&&e->exn>0){
                 if(!e->exsel_ok) e->exsel=0;
                 else if(e->exsel>0) e->exsel--;
@@ -344,36 +543,60 @@ static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
         snprintf(e->status,sizeof e->status,"open a file from the left first");
         return 0;
     }
-    if(ch==0){
+    /* Up/Down/PgUp/PgDn keep their column; anything else picks a new one */
+    if(!(ch==0&&!ctrl&&(vk==VK_UP||vk==VK_DOWN||vk==VK_PRIOR||vk==VK_NEXT))) e->goal_ok=0;
+    if(vk==VK_F9){ e->sug_on=0; if(shift) ed_fold_all(e,0); else ed_fold_toggle(e,e->cy); return 0; }
+    if(ch==0||vk==VK_DELETE){
         if(e->sug_on&&(vk==VK_UP||vk==VK_DOWN)){
             if(vk==VK_UP) e->sug_sel=(e->sug_sel+e->sug_n-1)%e->sug_n;
             else e->sug_sel=(e->sug_sel+1)%e->sug_n;
             return 0;
         }
-        if(vk==VK_UP||vk==VK_DOWN||vk==VK_LEFT||vk==VK_RIGHT){
-            e->sug_on=0;
-            if(ctl&SHIFT_PRESSED){
-                if(!e->sel_on){ e->sel_on=1; e->sel_ay=e->cy; e->sel_ax=e->cx; }
-            } else e->sel_on=0;
+        if(vk==VK_DELETE){
+            if(ctrl) ed_delete_word(e,1); else ed_delete_fwd(e);
+            ed_sug_update(e); return 0;
         }
-        if(vk==VK_HOME||vk==VK_END){
-            e->sug_on=0;
-            if(shift){
-                if(!e->sel_on){ e->sel_on=1; e->sel_ay=e->cy; e->sel_ax=e->cx; }
-            } else e->sel_on=0;
-            e->cx=(vk==VK_HOME)?0:e->ln[e->cy].len;
+        e->sug_on=0;
+        if(vk==VK_UP||vk==VK_DOWN||vk==VK_LEFT||vk==VK_RIGHT||vk==VK_HOME||vk==VK_END||
+           vk==VK_PRIOR||vk==VK_NEXT){
+            if(ctrl&&(vk==VK_UP||vk==VK_DOWN)){   /* Ctrl+Up/Down scroll the view one line */
+                if(vk==VK_UP&&e->top>0) e->top--;
+                else if(vk==VK_DOWN&&e->top+1<e->n) e->top++;
+                if(e->cy<e->top) e->cy=e->top;
+                { size_t rows=(size_t)ed_crows(e->vh>3?e->vh:24,e);
+                  if(e->cy>=e->top+rows) e->cy=e->top+rows-1; }
+                ed_clamp(e); e->status[0]=0; return 0;
+            }
+            ed_sel_begin(e,shift);
+            if(vk==VK_UP) ed_vmove(e,-1);
+            else if(vk==VK_DOWN) ed_vmove(e,1);
+            else if(vk==VK_PRIOR) ed_page(e,-1);
+            else if(vk==VK_NEXT) ed_page(e,1);
+            else if(vk==VK_LEFT){
+                if(ctrl) ed_word_left(e); else ed_move_left(e);
+            }
+            else if(vk==VK_RIGHT){ if(ctrl) ed_word_right(e); else ed_move_right(e); }
+            else if(vk==VK_HOME){ if(ctrl){ e->cy=0; e->cx=0; } else ed_smart_home(e); }
+            else if(vk==VK_END){
+                if(ctrl) e->cy=e->n?e->n-1:0;
+                ed_clamp(e); e->cx=e->ln[e->cy].len;
+            }
             e->status[0]=0;
             return 0;
         }
-        if(vk==VK_UP&&e->cy>0){ e->cy--; e->status[0]=0; }
-        else if(vk==VK_DOWN&&e->cy+1<e->n){ e->cy++; e->status[0]=0; }
-        else if(vk==VK_LEFT){ ed_move_left(e); e->status[0]=0; }
-        else if(vk==VK_RIGHT){ ed_move_right(e); e->status[0]=0; }
         return 0;
     }
-    if(ch==13){ if(e->sug_on){ ed_sug_accept(e); return 0; } ed_newline_smart(e); return 0; }
-    if(ch==8){ ed_backspace(e); ed_sug_update(e); return 0; }
-    if(ch==9){ if(e->sug_on){ ed_sug_accept(e); return 0; } ed_insert_bytes(e,"    ",4); ed_sug_update(e); return 0; }
+    if(ctrl&&(ch==10||ch==13||vk==VK_RETURN)){ e->sug_on=0; ed_fold_toggle(e,e->cy); return 0; }
+    if(ch==13){ if(e->sug_on){ ed_sug_accept(e); return 0; } if(!ed_autoclose_enter(e)) ed_newline_smart(e); return 0; }
+    if(vk==VK_BACK&&ctrl){ ed_delete_word(e,0); ed_sug_update(e); return 0; }
+    if(ch==8){ if(!ed_autoclose_backspace(e)) ed_backspace(e); ed_sug_update(e); return 0; }
+    if(ch==9||vk==VK_TAB){
+        if(shift){ ed_indent_lines(e,1); e->sug_on=0; return 0; }
+        if(e->sug_on){ ed_sug_accept(e); return 0; }
+        { size_t a,b; ed_line_range(e,&a,&b);
+          if(b>a){ ed_indent_lines(e,0); return 0; } }
+        ed_insert_bytes(e,"    ",4); ed_sug_update(e); return 0;
+    }
     if(ed_bind_match(e,KB_COPY,vk,ctl)){ if(!ed_sel_empty(e)) ed_copy_sel(e); else ed_copy_line(e); return 0; }
     if(ed_bind_match(e,KB_CUT,vk,ctl)){
         if(!ed_sel_empty(e)&&!e->is_binary){
@@ -383,8 +606,8 @@ static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
     }
     if(ed_bind_match(e,KB_PASTE,vk,ctl)){
         size_t slen=0; char *st=ed_sys_paste(&slen);
-        if(st){ ed_insert_bytes(e,st,slen); free(st); }
-        else if(e->clip) ed_insert_bytes(e,e->clip,e->cliplen);
+        if(st){ ed_paste_text(e,st,slen); free(st); }
+        else if(e->clip) ed_paste_text(e,e->clip,e->cliplen);
         else snprintf(e->status,sizeof e->status,"clipboard empty (^C copies first)");
         e->sug_on=0;
         return 0;
@@ -407,6 +630,16 @@ static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
         }
         if(ch==14&&e->sug_on){ e->sug_sel=(e->sug_sel+1)%e->sug_n; return 0; }
         if(ch==16&&e->sug_on){ e->sug_sel=(e->sug_sel+e->sug_n-1)%e->sug_n; return 0; }
+        e->sug_on=0;
+        if(vk==VK_OEM_2||(ch==0x1f&&vk!=VK_OEM_MINUS)){ ed_toggle_comment(e); return 0; }
+        if(vk=='D'&&!shift){ ed_duplicate_lines(e); return 0; }
+        if(vk=='K'&&shift){ ed_delete_lines(e); return 0; }
+        if(vk=='G'&&!shift){ ed_goto_prompt(e); return 0; }
+        if(vk=='L'&&!shift){   /* select the line (again: extend by one line) */
+            if(ed_sel_empty(e)){ e->sel_on=1; e->sel_ay=e->cy; e->sel_ax=0; }
+            if(e->cy+1<e->n){ e->cy++; e->cx=0; } else e->cx=e->ln[e->cy].len;
+            return 0;
+        }
         return 0;
     }
     if(ch>=32){
@@ -418,7 +651,7 @@ static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
         { unsigned long cp;
           if(ch>=0xDC00&&ch<=0xDFFF&&e->surr_hi){ cp=0x10000UL+(((unsigned long)(e->surr_hi-0xD800))<<10)+(unsigned long)(ch-0xDC00); e->surr_hi=0; }
           else { e->surr_hi=0; cp=(unsigned long)ch; }
-          ed_insert_cp(e,cp); }
+          if(!ed_autoclose_type(e,cp)) ed_insert_cp(e,cp); }
         ed_sug_update(e);
         return 0;
     }
@@ -427,12 +660,17 @@ static int ed_key(Editor *e,HANDLE hin,DWORD old,WORD vk,WCHAR ch,DWORD ctl){
 
 /* Move the code cursor to window-relative (x,y); clamps into view */
 static void ed_set_cursor_xy(Editor *e,int x,int y){
+    e->goal_ok=0;
     int H=e->vh>0?e->vh:24, W=e->vw>0?e->vw:80;
     int cx=ed_code_x(e), cw=ed_code_w(e,W);
     int rows=ed_crows(H,e);
     long li=(long)e->top+(y-1);
+    if(e->fold_any&&e->rowmap_n>0){
+        int r=y-1; if(r<0) r=0; if(r>=e->rowmap_n) r=e->rowmap_n-1;
+        li=(long)e->rowmap[r];
+    }
     if(li<0) li=0;
-    if(li>=(long)e->top+rows) li=(long)e->top+rows-1;
+    if(!e->fold_any&&li>=(long)e->top+rows) li=(long)e->top+rows-1;
     if(li>=(long)e->n) li=(long)e->n-1;
     if(li<0) li=0;
     e->focus=0; e->status[0]=0;
@@ -447,6 +685,9 @@ static void ed_set_cursor_xy(Editor *e,int x,int y){
       e->cx=k; }
 }
 
+#ifndef MOUSE_HWHEELED
+#define MOUSE_HWHEELED 0x0008   /* tilt wheel / touchpad sideways */
+#endif
 /* Click/wheel in buffer coords */
 static void ed_mouse(Editor *e,MOUSE_EVENT_RECORD *m){
     if(e->fnd_on){
@@ -517,6 +758,13 @@ static void ed_mouse(Editor *e,MOUSE_EVENT_RECORD *m){
     CROWS=ed_crows(H,e);
     exvw=ed_ex_width(e); exx=ed_ex_x(e,W); divx=ed_div_x(e,W);
     codex=ed_code_x(e); scrollx=ed_scroll_x(e,W);
+    /* Tab strip: wheel (or tilt) scrolls the tabs sideways */
+    if(y==0&&(m->dwEventFlags==MOUSE_WHEELED||m->dwEventFlags==MOUSE_HWHEELED)){
+        int pos=((short)(m->dwButtonState>>16))>0;
+        if(m->dwEventFlags==MOUSE_WHEELED) ed_tab_wheel(e,pos?-1:1);
+        else ed_tab_wheel(e,pos?1:-1);
+        return;
+    }
     if(m->dwEventFlags==MOUSE_WHEELED){
         int up=((short)(m->dwButtonState>>16))>0;
         if(ph>0&&y>=ptop){
@@ -529,17 +777,10 @@ static void ed_mouse(Editor *e,MOUSE_EVENT_RECORD *m){
             if(up){ if(e->extop>=3) e->extop-=3; else e->extop=0; }
             else e->extop+=3;
             ed_clamp_view(e,H);
-            /* keep selection visible so next draw doesn't snap back */
-            if(e->exn>0){
-                int erows=CROWS>2?CROWS-2:1;
-                if((int)e->exsel<(int)e->extop) e->exsel=e->extop;
-                if((int)e->exsel>=(int)(e->extop+erows)){
-                    e->exsel=e->extop+erows-1;
-                    if(e->exsel>=e->exn) e->exsel=e->exn-1;
-                }
-                e->exsel_ok=1;
-                e->focus=1;
-            }
+            /* Only the view scrolls; the selected file stays selected (it may
+               scroll out of sight). Moving the selection brings it back. */
+            e->ex_detached=1;
+            if(e->exn>0) e->focus=1;
             e->status[0]=0;
         } else {
             if(ctrl){
@@ -555,7 +796,8 @@ static void ed_mouse(Editor *e,MOUSE_EVENT_RECORD *m){
                 }
                 return;
             }
-            if(up){ if(e->top>=3) e->top-=3; else e->top=0; }
+            if(e->fold_any) e->top=ed_vis_step(e,e->top,up?-3:3);
+            else if(up){ if(e->top>=3) e->top-=3; else e->top=0; }
             else e->top+=3;
             ed_clamp_view(e,H);
             e->sug_on=0;
@@ -645,6 +887,14 @@ static void ed_mouse(Editor *e,MOUSE_EVENT_RECORD *m){
         return;
       }
       if(y==0&&left){ ed_tab_click(e,x); return; }
+      if(y==0&&(m->dwButtonState&FROM_LEFT_2ND_BUTTON_PRESSED)){   /* middle click closes a tab */
+          int i;
+          for(i=0;i<e->tab_n;i++)
+              if(e->tab_x0[i]>=0&&x>=e->tab_x0[i]&&x<e->tab_x1[i]){
+                  char p[1024]; snprintf(p,sizeof p,"%s",e->tab_path[i]);
+                  ed_tab_close(e,p); return;
+              }
+      }
       if(left&&x==scrollx&&y>=1&&y<=CROWS){
           int thumb_start,thumb_len,row=y-1;
           ed_scrollbar_geom(e,CROWS,&thumb_start,&thumb_len);
@@ -700,6 +950,12 @@ static void ed_mouse(Editor *e,MOUSE_EVENT_RECORD *m){
             if(y==y0+i&&x>=x0&&x<x0+bw){ e->sug_sel=i; ed_sug_accept(e); return; }
         }
     }
+    { /* fold arrow in the gutter (number, space, arrow) */
+      int ax=codex+(int)e->numw-4;
+      if(e->fold_gutter&&e->path[0]&&x>=ax-1&&x<=ax+1&&y-1<e->rowmap_n&&y>=1){
+          size_t li=e->rowmap[y-1];
+          if(li<e->n&&(e->ln[li].fold||ed_foldable(e,li))){ ed_fold_toggle(e,li); e->focus=0; return; }
+      } }
     ed_set_cursor_xy(e,x,y);
     e->sel_on=1; e->sel_ay=e->cy; e->sel_ax=e->cx; e->sel_armed=1;
     e->sug_on=0;   /* suggestions only appear after typing */
@@ -728,6 +984,9 @@ static int ed_same_path(const char *a,const char *b){
 /* Drive root like C:\ , C: , C:/ or UNC root \\srv\share */
 static int ed_is_drive_root(const char *p){
     if(!p||!p[0]) return 1;
+#if !defined(_WIN32)
+    if(p[0]=='/'&&(!p[1]||(p[1]=='/'&&!p[2]))) return 1;   /* the filesystem root */
+#endif
     if((p[0]=='\\'&&p[1]=='\\')){           /* \\srv\share[\] */
         const char *q=strchr(p+2,'\\');
         if(!q) q=strchr(p+2,'/');
@@ -743,7 +1002,7 @@ static int ed_is_drive_root(const char *p){
         if((p[2]=='\\'||p[2]=='/')&&!p[3]) return 1;  /* C:\ */
         return 0;
     }
-    if(!strcmp(p,".")||!strcmp(p,".\\")||!strcmp(p,"./")) return 0; /* resolved later */
+    if(!strcmp(p,".")||!strcmp(p,"." ED_S)||!strcmp(p,"./")) return 0; /* resolved later */
     return 0;
 }
 
@@ -766,10 +1025,39 @@ static int ed_is_bad_implicit_root(const char *p){
 }
 
 /* Entry: NULL=cwd, file, or dir */
+/* Work that waits until typing pauses: structural diagnostics, the crash-recovery
+   journal (writes every unsaved buffer to disk) and autosave. Running these on
+   every keystroke made typing in big files lag. */
+#define ED_DIAG_DELAY 300
+#define ED_RECOVERY_DELAY 1500
+#define ED_AUTOSAVE_DELAY 30000
+static DWORD ed_idle_left(DWORD el,DWORD delay){ return el>=delay?0:delay-el; }
+static DWORD ed_idle_wait(Editor *e){
+    DWORD el=GetTickCount()-e->last_edit_tick, w=INFINITE, t;
+    if(e->diag_pending){ t=ed_idle_left(el,ED_DIAG_DELAY); if(t<w) w=t; }
+    if(e->recovery_pending){ t=ed_idle_left(el,ED_RECOVERY_DELAY); if(t<w) w=t; }
+    if(e->opt_autosave&&ed_unsaved_count(e)>0){ t=ed_idle_left(el,ED_AUTOSAVE_DELAY); if(t<w) w=t; }
+    if(ed_job_running(e)&&w>30) w=30;   /* poll a running command's output */
+    if(e->path[0]&&w>1500) w=1500;      /* notice edits made outside lcode */
+    return w;
+}
+static int ed_idle_run(Editor *e){
+    DWORD el=GetTickCount()-e->last_edit_tick;
+    int redraw=0;
+    if(ed_job_running(e)) redraw|=ed_job_poll(e);
+    if(e->diag_pending&&el>=ED_DIAG_DELAY){ e->diag_pending=0; ed_diag_live(e); redraw=1; }
+    if(e->recovery_pending&&el>=ED_RECOVERY_DELAY){ ed_recovery_save(e); redraw=1; }
+    if(e->opt_autosave&&el>=ED_AUTOSAVE_DELAY&&ed_unsaved_count(e)>0){
+        ed_save_all(e); e->last_edit_tick=GetTickCount(); redraw=1;
+    }
+    redraw|=ed_disk_watch(e);   /* last: its message wins */
+    return redraw;
+}
+
 static void lc_code(const char *start){
     HANDLE hin=GetStdHandle(STD_INPUT_HANDLE);
     DWORD m=0, old=0;
-    Editor e;
+    static Editor e;   /* ~1 MB of tables: static, not on the stack */
     if(start&&luc_has_suffix(start,".cfg")){
         lc_install_plugin_cfg(start);
         return;
@@ -793,7 +1081,8 @@ static void lc_code(const char *start){
     e.icons_nerd=0;
     if(start&&*start){
         if(ed_isdir(start)){
-            snprintf(e.exdir,sizeof e.exdir,"%s",start);
+            if(!GetFullPathNameA(start,sizeof e.exdir,e.exdir,NULL))   /* show the folder's real name */
+                snprintf(e.exdir,sizeof e.exdir,"%s",start);
             e.focus=1;
         } else {
             snprintf(e.path,sizeof e.path,"%s",start);
@@ -818,7 +1107,7 @@ static void lc_code(const char *start){
                 e.exdir,
                 ed_is_home_path(e.exdir)?"your home folder":"a drive root");
             printf("cd into a project first, or pass one explicitly:\n");
-            printf("  luc --lcode <folder>   (e.g. luc --lcode .\\luc)\n");
+            printf("  luc --lcode <folder>   (e.g. luc --lcode ." ED_S "luc)\n");
             return;
         }
         e.focus=1;
@@ -836,16 +1125,12 @@ static void lc_code(const char *start){
         ed_clamp(&e);
         ed_draw(&e);
         for(;;){
-            INPUT_RECORD ir; DWORD n=0, wait_ms=INFINITE, wait_rc;
-            if(e.opt_autosave&&ed_unsaved_count(&e)>0){
-                DWORD elapsed=GetTickCount()-e.last_edit_tick;
-                wait_ms=elapsed>=30000?0:30000-elapsed;
-            }
+            INPUT_RECORD ir; DWORD n=0, wait_ms, wait_rc;
+            wait_ms=ed_idle_wait(&e);
             wait_rc=WaitForSingleObject(hin,wait_ms);
             if(wait_rc==WAIT_TIMEOUT){
-                ed_save_all(&e);
-                e.last_edit_tick=GetTickCount();
-                break;
+                if(ed_idle_run(&e)) break;   /* something visible changed: repaint */
+                continue;
             }
             if(wait_rc!=WAIT_OBJECT_0) goto done;
             if(!ReadConsoleInputW(hin,&ir,1,&n)) goto done;
@@ -1062,16 +1347,20 @@ static void lc_code(const char *start){
             }
             if(ir.EventType==WINDOW_BUFFER_SIZE_EVENT) break;  /* resize */
             if(ir.EventType!=KEY_EVENT||!ir.Event.KeyEvent.bKeyDown) continue;
+            if(ed_burst_starts(&e,hin,&ir.Event.KeyEvent)){
+                ed_paste_burst(&e,hin,ir.Event.KeyEvent.uChar.UnicodeChar);
+                break;
+            }
             if(ed_key(&e,hin,old,ir.Event.KeyEvent.wVirtualKeyCode,
                       ir.Event.KeyEvent.uChar.UnicodeChar,
                       ir.Event.KeyEvent.dwControlKeyState)) goto done;
             break;
         }
-        if(e.diag_pending){ e.diag_pending=0; ed_diag_live(&e); }
-        if(e.recovery_pending) ed_recovery_save(&e);
+        ed_idle_run(&e);   /* only work that is already due; typing defers it */
         ed_clamp(&e);
     }
 done:
+    if(e.job_on){ e.job_stop_n=2; ed_job_kill(&e); ed_job_close(&e); e.job_on=0; }   /* no orphans */
     if(e.diag_pending){ e.diag_pending=0; ed_diag_live(&e); }
     if(e.recovery_pending) ed_recovery_save(&e);
     SetConsoleMode(hin,old);

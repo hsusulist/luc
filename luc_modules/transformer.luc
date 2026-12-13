@@ -553,7 +553,7 @@ function Transformer:step(id, state)
         error(sformat("Transformer:step: context is full (%d tokens)", self.max_seq), 2)
     end
     if type(id) != "number" or id < 1 or id > self.vocab then
-        error("Transformer:step: token id out of range: " .. tostring(id), 2)
+        error("Transformer:step: token id out of range: " +# tostring(id), 2)
     end
 
     create B = state.buf

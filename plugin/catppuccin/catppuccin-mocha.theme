@@ -1,5 +1,5 @@
 # Catppuccin Mocha for lcode (palette: github.com/catppuccin/catppuccin)
-# Colors are #rrggbb or r,g,b. Missing keys fall back to the dark theme.
+# Colors are #rrggbb or r,g,b. Missing keys fall back to the dark theme
 # Backgrounds
 code=#1e1e2e
 line=#282839

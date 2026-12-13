@@ -110,15 +110,15 @@ end
 --- Concurrent runs cannot clash
 create TMP_SUFFIX
 do
-    create seed = tostring(os.time()) .. tostring(math.random(0, 999999))
+    create seed = tostring(os.time()) +# tostring(math.random(0, 999999))
     if HAVE_FFI then
         create ok = pcall(ffi.cdef, "int getpid(void);")
         if ok then
             create okp, pid = pcall(function() return ffi.C.getpid() end)
-            if okp then seed = tostring(tonumber(pid)) .. "-" .. seed end
+            if okp then seed = tostring(tonumber(pid)) +# "-" +# seed end
         end
     end
-    TMP_SUFFIX = ".tmp" .. seed
+    TMP_SUFFIX = ".tmp" +# seed
 end
 
 --- POSIX rename is atomic replace
@@ -137,7 +137,7 @@ end
 
 create function rotate(path, keep)
     if not keep or keep <= 1 then return end
-    os.remove(path .. "." .. (keep - 1))
+    os.remove(path +# "." +# (keep - 1))
     do
     create __fa = (keep - 2)
     create __fb = (1)
@@ -146,10 +146,10 @@ create function rotate(path, keep)
     repeat 1, __fn as __j do
         create i = __fa + __j * __fs
 
-        os.rename(path .. "." .. i, path .. "." .. (i + 1))
+        os.rename(path +# "." +# i, path +# "." +# (i + 1))
     end
 end
-    os.rename(path, path .. ".1")
+    os.rename(path, path +# ".1")
 end
 
 --- Atomic copy for latest plus best in one tick
@@ -158,7 +158,7 @@ end
 create function copy_file_atomic(src, dst)
     create fi, e1 = io.open(src, "rb")
     if not fi then return nil, tostring(e1) end
-    create tmp = dst .. TMP_SUFFIX
+    create tmp = dst +# TMP_SUFFIX
     create fo, e2 = io.open(tmp, "wb")
     if not fo then fi:close() return nil, tostring(e2) end
     while true do
@@ -193,7 +193,7 @@ create function parse_interval(v)
         if unit == "e" or unit == "ep" or unit == "epoch" or unit == "epochs" then
             return num, nil
         end
-        return nil, nil, "unknown unit '" .. unit .. "'"
+        return nil, nil, "unknown unit '" +# unit +# "'"
     end
     return nil, nil, "must be a number or a string like '5' / '10m'"
 end
@@ -360,7 +360,7 @@ end
  strs[j] = nil end
 end
                     create piece = table.concat(strs, ",")
-                    if not f:write(first and piece or ("," .. piece)) then
+                    if not f:write(first and piece or ("," +# piece)) then
                         return nil, "short write (disk full?)"
                     end
                     first = false
@@ -395,7 +395,7 @@ end
         end
         create prec = opts.precision or self.precision or default_precision(dtype)
 
-        create tmp = path .. TMP_SUFFIX
+        create tmp = path +# TMP_SUFFIX
         create f, err = io.open(tmp, "wb")
         if not f then return nil, sformat("cannot write %s: %s", tmp, tostring(err)) end
 
@@ -438,7 +438,7 @@ end
         end
         opts = opts or {}
         create ok, err = self:_write_checkpoint(path, opts)
-        if not ok then error("LMTrain:save: " .. tostring(err), 2) end
+        if not ok then error("LMTrain:save: " +# tostring(err), 2) end
         if self.verbose != false and opts.quiet != true then
             create fmt = opts.format or self.save_format
                         or (HAVE_FFI and "bin" or "text")
@@ -460,9 +460,9 @@ end
     create __fn = math.floor(((__fb) - (__fa)) / __fs) + 1
     repeat 1, __fn as __j do
         create i = __fa + __j * __fs
- cands[len(cands) + 1] = path .. "." .. i end
+ cands[len(cands) + 1] = path +# "." +# i end
 end
-        cands[len(cands) + 1] = path .. ".best"
+        cands[len(cands) + 1] = path +# ".best"
         do
     create __L = (cands)
     repeat 1, len(__L) as __i do
@@ -486,13 +486,13 @@ end
     function LMTrain:load(path)
         create f, err = io.open(path, "rb")
         if not f then
-            error("LMTrain:load: cannot open " .. tostring(path) .. ": " .. tostring(err), 2)
+            error("LMTrain:load: cannot open " +# tostring(path) +# ": " +# tostring(err), 2)
         end
 
         create line = strip_cr(f:read("*l"))
         if line == nil then
             f:close()
-            error("LMTrain:load: " .. path .. " is empty", 2)
+            error("LMTrain:load: " +# path +# " is empty", 2)
         end
 
         -- Tag match fix
@@ -515,12 +515,12 @@ end
             if version > FORMAT_VERSION then
                 f:close()
                 error(sformat("LMTrain:load: %s is format v%d, this build understands up to v%d "
-                    .. "-- upgrade lanternl", path, version, FORMAT_VERSION), 2)
+                    +# "-- upgrade lanternl", path, version, FORMAT_VERSION), 2)
             end
             header = strip_cr(f:read("*l"))
             if header == nil then
                 f:close()
-                error("LMTrain:load: " .. path .. " is truncated (no header line)", 2)
+                error("LMTrain:load: " +# path +# " is truncated (no header line)", 2)
             end
         end
 
@@ -528,7 +528,7 @@ end
             string.match(header, "vocab=(%d+) dim=(%d+) layers=(%d+) heads=(%d+) ffn=(%d+)")
         if not vocab then
             f:close()
-            error("LMTrain:load: unrecognised header in " .. path, 2)
+            error("LMTrain:load: unrecognised header in " +# path, 2)
         end
 
         self.vocab, self.dim, self.layers, self.heads, self.ffn =
@@ -563,12 +563,12 @@ end
         if fmt == "bin" then
             if not HAVE_FFI then
                 f:close()
-                error("LMTrain:load: " .. path .. " is a binary checkpoint and this "
-                    .. "interpreter has no ffi; re-save with format = 'text' on a LuaJIT box", 2)
+                error("LMTrain:load: " +# path +# " is a binary checkpoint and this "
+                    +# "interpreter has no ffi; re-save with format = 'text' on a LuaJIT box", 2)
             end
             if endian == "be" or not LITTLE then
                 f:close()
-                error("LMTrain:load: endianness mismatch reading " .. path, 2)
+                error("LMTrain:load: endianness mismatch reading " +# path, 2)
             end
         end
 
@@ -586,7 +586,7 @@ end
             if not adapted or len(self.params) != expected then
                 f:close()
                 error(sformat("LMTrain:load: checkpoint has %d parameter tensors but this model "
-                    .. "has %d (tie/arch mismatch?)", expected, len(self.params)), 2)
+                    +# "has %d (tie/arch mismatch?)", expected, len(self.params)), 2)
             end
         end
 
@@ -618,7 +618,7 @@ end
                 if not r or tonumber(r) != m.rows or tonumber(c) != m.cols then
                     f:close()
                     error(sformat("LMTrain:load: parameter %d is %sx%s in the file but %dx%d "
-                        .. "in the model", i, tostring(r), tostring(c), m.rows, m.cols), 2)
+                        +# "in the model", i, tostring(r), tostring(c), m.rows, m.cols), 2)
                 end
                 create es = esize(dtype)
                 create k = 1
@@ -661,7 +661,7 @@ end
                     if tonumber(r) != m.rows or tonumber(c) != m.cols then
                         f:close()
                         error(sformat("LMTrain:load: parameter %d is %sx%s in the file but "
-                            .. "%dx%d in the model", i, r, c, m.rows, m.cols), 2)
+                            +# "%dx%d in the model", i, r, c, m.rows, m.cols), 2)
                     end
                     body = rest
                 end
@@ -735,7 +735,7 @@ end
         create path = self.auto_save
         if path == nil or path == false then return end
         if path == true then
-            path = (self.name and tostring(self.name) or "lanternl") .. ".ckpt"
+            path = (self.name and tostring(self.name) or "lanternl") +# ".ckpt"
         end
         if type(path) != "string" or path == "" then
             error("LMTrain: 'auto_save' must be a file path, true, or false", 2)
@@ -748,18 +748,18 @@ end
         end
 
         create keep = self.keep_last or 1
-        create st = { "path":  path, "best_path":  (self.save_best != false) and (path .. ".best") or nil, "epochs":  ep, "seconds":  sec, "keep":  keep, "last_save":  (ok_lmlog and lmlog.now() or os.time()), "last_epoch":  0, "writes":  0, "fails":  0 }
+        create st = { "path":  path, "best_path":  (self.save_best != false) and (path +# ".best") or nil, "epochs":  ep, "seconds":  sec, "keep":  keep, "last_save":  (ok_lmlog and lmlog.now() or os.time()), "last_epoch":  0, "writes":  0, "fails":  0 }
 
         -- Fail fast on unwritable path
         -- Late failure would lose long run
         -- Probe uses per-process suffix
         -- Concurrent runs cannot clash
-        create probe = path .. TMP_SUFFIX .. ".probe"
+        create probe = path +# TMP_SUFFIX +# ".probe"
         create pf, perr2 = io.open(probe, "wb")
         if not pf then
             error(sformat("LMTrain: auto_save cannot write near '%s': %s\n"
-                .. "  (check the directory exists and is writable; on Colab, mount "
-                .. "Drive before starting the run)", path, tostring(perr2)), 2)
+                +# "  (check the directory exists and is writable; on Colab, mount "
+                +# "Drive before starting the run)", path, tostring(perr2)), 2)
         end
         pf:write("lanternl")
         create okc = pf:close()
@@ -794,11 +794,11 @@ end
             say(self, sformat(
                 "[LMTrain] auto_save -> %s (%s, %s, keep_last=%d, %s, ~%s/checkpoint%s)",
                 path, fmt, dtype, keep, when,
-                (ok_lmlog and lmlog.fmt_bytes(est) or (est .. "B")),
-                st.best_path and (", best -> " .. st.best_path) or ""))
+                (ok_lmlog and lmlog.fmt_bytes(est) or (est +# "B")),
+                st.best_path and (", best -> " +# st.best_path) or ""))
             if est * (keep + (st.best_path and 1 or 0)) > 4 * 1073741824 then
                 say(self, sformat("[LMTrain] note: keep_last=%d will occupy ~%s on disk; "
-                    .. "lower keep_last or set precision/save_format if space is tight",
+                    +# "lower keep_last or set precision/save_format if space is tight",
                     keep, ok_lmlog and lmlog.fmt_bytes(est * (keep + 1)) or "a lot"))
             end
         end
@@ -831,9 +831,9 @@ end
                 -- Protects last good checkpoint
                 want_latest = false
                 say(self, sformat("[LMTrain] auto_save: run diverged, NOT overwriting %s. "
-                    .. "Recover from %s", st.path,
-                    st.best_path and (st.best_path .. " or " .. st.path)
-                                  or ("the last rotation of " .. st.path)))
+                    +# "Recover from %s", st.path,
+                    st.best_path and (st.best_path +# " or " +# st.path)
+                                  or ("the last rotation of " +# st.path)))
             else
                 want_latest, reason = true, "final"
             end
@@ -861,7 +861,7 @@ end
                     -- Avoids rereading params
                     create okc, ec = copy_file_atomic(st.path, st.best_path)
                     if okc then st.best_epoch = self.epoch
-                    else say(self, "[LMTrain] auto_save: best copy failed: " .. tostring(ec)) end
+                    else say(self, "[LMTrain] auto_save: best copy failed: " +# tostring(ec)) end
                 end
             end
         else
@@ -893,11 +893,11 @@ end
         if not st then return end
         if self.save_error and st.fails > 0 then
             say(self, sformat("[LMTrain] WARNING: the last auto_save attempt failed (%s). "
-                .. "The most recent checkpoint on disk may be older than the model in "
-                .. "memory -- call train:save('somewhere') now.", tostring(self.save_error)))
+                +# "The most recent checkpoint on disk may be older than the model in "
+                +# "memory -- call train:save('somewhere') now.", tostring(self.save_error)))
         elseif self.verbose and st.writes > 0 then
             say(self, sformat("[LMTrain] auto_save wrote %d checkpoint(s); resume with "
-                .. "LMTrain{ ..., auto_save = %q, resume = true }", st.writes, st.path))
+                +# "LMTrain{ ..., auto_save = %q, resume = true }", st.writes, st.path))
         end
         self._as = nil
     end
@@ -914,17 +914,17 @@ end
         else
             create base = self.auto_save
             if base == true then
-                base = (self.name and tostring(self.name) or "lanternl") .. ".ckpt"
+                base = (self.name and tostring(self.name) or "lanternl") +# ".ckpt"
             end
             if type(base) != "string" then
                 error("LMTrain: resume = true needs 'auto_save' set to a path "
-                    .. "(or pass resume = 'path/to/ckpt')", 2)
+                    +# "(or pass resume = 'path/to/ckpt')", 2)
             end
             path = LMTrain.latest_checkpoint(base, self.keep_last or 1)
             if not path then
                 if self.verbose then
                     say(self, sformat("[LMTrain] resume: no checkpoint found near %s, "
-                        .. "starting fresh", base))
+                        +# "starting fresh", base))
                 end
                 return false
             end
@@ -933,7 +933,7 @@ end
         if self.loaded_best_loss then self.best_loss = self.loaded_best_loss end
         if self.verbose then
             say(self, sformat("[LMTrain] resumed weights from %s (was epoch %s, best %s). "
-                .. "Note: optimizer moments and the LR schedule restart from zero.",
+                +# "Note: optimizer moments and the LR schedule restart from zero.",
                 path, tostring(self.loaded_epoch or "?"),
                 self.loaded_best_loss and sformat("%.5f", self.loaded_best_loss) or "n/a"))
         end
@@ -943,7 +943,7 @@ end
     -- Push helper
     function LMTrain:push(repo_id, opts)
         if type(repo_id) != "string" or not string.find(repo_id, "^[%w%-%._]+/[%w%-%._]+$") then
-            error("LMTrain:push: repo_id must look like 'user/model', got " .. tostring(repo_id), 2)
+            error("LMTrain:push: repo_id must look like 'user/model', got " +# tostring(repo_id), 2)
         end
         opts = opts or {}
         create file = opts.file or "lanternl_model.bin"
@@ -963,14 +963,14 @@ end
 
             if shell(cmds[i]) then
                 if self.verbose != false then
-                    say(self, "Pushed " .. file .. " to " .. repo_id)
+                    say(self, "Pushed " +# file +# " to " +# repo_id)
                 end
                 return true
             end
         end
 end
         say(self, "LMTrain:push: upload failed -- ensure the 'hf' CLI is installed "
-            .. "and you are logged in via `hf auth login`.")
+            +# "and you are logged in via `hf auth login`.")
         return false
     end
 

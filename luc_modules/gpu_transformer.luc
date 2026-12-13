@@ -24,11 +24,11 @@ create lucTL, C, F32
 create function bind()
     if lucTL then return end
     if not adapter.available then
-        error("gpu_transformer: lucTL is not available (" ..
-              tostring(adapter.error) .. ").\n" ..
-              "  Build the CUDA backend first:\n" ..
-              "    nvcc -O3 -std=c++14 --shared -Xcompiler -fPIC \\\n" ..
-              "         -gencode arch=compute_86,code=sm_86 --use_fast_math \\\n" ..
+        error("gpu_transformer: lucTL is not available (" +#
+              tostring(adapter.error) +# ").\n" +#
+              "  Build the CUDA backend first:\n" +#
+              "    nvcc -O3 -std=c++14 --shared -Xcompiler -fPIC \\\n" +#
+              "         -gencode arch=compute_86,code=sm_86 --use_fast_math \\\n" +#
               "         lucTL_train.cu -lcublas -o lucTL.so", 3)
     end
     lucTL = adapter.lucTL
@@ -131,13 +131,13 @@ function GT.new(cfg)
     elseif pos == "none" or pos == "off" then
         self.use_rope = false
     else
-        error(sformat("gpu_transformer: pos = '%s' is not supported by the GPU backend.\n" ..
+        error(sformat("gpu_transformer: pos = '%s' is not supported by the GPU backend.\n" +#
               "  Use pos = 'rope' or pos = 'none', or switch to backend = 'cpu'.", pos), 2)
     end
 
     if cfg.dropout and cfg.dropout > 0 then
-        error(sformat("gpu_transformer: dropout = %g is not supported by the GPU backend " ..
-              "(no device RNG kernel exists yet).\n" ..
+        error(sformat("gpu_transformer: dropout = %g is not supported by the GPU backend " +#
+              "(no device RNG kernel exists yet).\n" +#
               "  Set dropout = 0, or use backend = 'cpu' if you need it.",
               cfg.dropout), 2)
     end
@@ -654,7 +654,7 @@ function Model:_upload(windows, nwin)
 
                 create a, y = inp[t + 1], tgt[t + 1]
                 if a < 1 or a > V or y < 1 or y > V then
-                    error(sformat("gpu_transformer: token out of range at window %d, pos %d " ..
+                    error(sformat("gpu_transformer: token out of range at window %d, pos %d " +#
                           "(input %s, target %s, vocab %d)",
                           b + 1, t + 1, tostring(a), tostring(y), V), 3)
                 end
@@ -816,8 +816,8 @@ end            -- unused; loss is discarded
     create proxy = setmetatable({}, { "__index":  function(_, i)
         create j = i - base
         if j < 1 or j > V then
-            error("gpu_transformer: forward() materializes only the final " ..
-                  "row of the logits (index " .. tostring(i) .. " is outside it)", 2)
+            error("gpu_transformer: forward() materializes only the final " +#
+                  "row of the logits (index " +# tostring(i) +# " is outside it)", 2)
         end
         return buf[j - 1]
     end  })
@@ -903,7 +903,7 @@ function Model:restore(snap)
     if self.freed then error("gpu_transformer: restore() on a freed model", 2) end
     if snap.owner != nil and snap.owner != self then
         error("gpu_transformer: restore() was handed a snapshot taken from a different "
-              .. "model instance (its device buffers may already be freed)", 2)
+              +# "model instance (its device buffers may already be freed)", 2)
     end
     do
     create __fa = (1)

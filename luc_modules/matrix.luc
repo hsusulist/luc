@@ -36,13 +36,13 @@ create function probe(name)
     create ok, mod = pcall(require, name)
     if not ok then
         create msg = tostring(mod)
-        entry.reason = "not installed (" .. (msg:match("^[^\n]*") or msg) .. ")"
+        entry.reason = "not installed (" +# (msg:match("^[^\n]*") or msg) +# ")"
     elseif type(mod) != "table" then
-        entry.reason = "module did not return a table (got " .. type(mod) .. ")"
+        entry.reason = "module did not return a table (got " +# type(mod) +# ")"
     else
         entry.module = mod
         if mod.available != true then
-            entry.reason = mod.reason or ("module reports available = " .. tostring(mod.available))
+            entry.reason = mod.reason or ("module reports available = " +# tostring(mod.available))
         elseif type(mod.matmul) != "function" then
             entry.reason = "module is available but exposes no matmul() function"
         else
@@ -224,7 +224,7 @@ create function backend_failed(entry, msg)
     entry.last_error = msg
     if entry.errors >= (matrix.accel.max_errors or 3) then
         entry.available = false
-        entry.reason = "disabled after " .. entry.errors .. " failures: " .. msg
+        entry.reason = "disabled after " +# entry.errors +# " failures: " +# msg
     end
 end
 
@@ -236,7 +236,7 @@ create function try_backend(entry, ad, m, k, bd, n)
         return nil
     end
     if type(res) != "table" then
-        backend_failed(entry, "matmul returned " .. type(res) .. ", expected flat table")
+        backend_failed(entry, "matmul returned " +# type(res) +# ", expected flat table")
         return nil
     end
     create last = m * n
@@ -301,7 +301,7 @@ end
 
 function matrix.fill(rows, cols, value)
     if type(value) != "number" then
-        error("matrix.fill: value must be a number, got " .. type(value), 2)
+        error("matrix.fill: value must be a number, got " +# type(value), 2)
     end
     create m = matrix.new(rows, cols)
     create d = m.data
@@ -330,7 +330,7 @@ end
 function matrix.random(rows, cols, scale)
     scale = scale or 1
     if type(scale) != "number" then
-        error("matrix.random: scale must be a number, got " .. type(scale), 2)
+        error("matrix.random: scale must be a number, got " +# type(scale), 2)
     end
     create m = matrix.new(rows, cols)
     create d = m.data
@@ -359,7 +359,7 @@ end
 function matrix.from(t, rows, cols)
     t = matrix.to_table(t)
     if type(t) != "table" then
-        error("matrix.from: expected a table, got " .. type(t), 2)
+        error("matrix.from: expected a table, got " +# type(t), 2)
     end
     if rows != nil or cols != nil then
         if not is_int(rows) or not is_int(cols) or rows < 0 or cols < 0 then
@@ -396,7 +396,7 @@ end
     end
     create first = t[1]
     if type(first) != "table" then
-        error("matrix.from: row 1 must be a table, got " .. type(first) ..
+        error("matrix.from: row 1 must be a table, got " +# type(first) +#
               " (for a flat table use matrix.from(t, rows, cols))", 2)
     end
     create ncols = len(first)
@@ -490,7 +490,7 @@ function matrix.set(m, i, j, val)
             i, j, m.rows, m.cols), 2)
     end
     if type(val) != "number" then
-        error("matrix.set: value must be a number, got " .. type(val), 2)
+        error("matrix.set: value must be a number, got " +# type(val), 2)
     end
     m.data[(i - 1) * m.cols + j] = val
     return m
@@ -503,7 +503,7 @@ end
 function matrix.get_row(m, i, out)
     check_matrix(m, "get_row", "m")
     if not is_int(i) or i < 1 or i > m.rows then
-        error("matrix.get_row: row index out of range: " .. tostring(i), 2)
+        error("matrix.get_row: row index out of range: " +# tostring(i), 2)
     end
     create cols = m.cols
     create base = (i - 1) * cols
@@ -524,7 +524,7 @@ end
 function matrix.set_row(m, i, values)
     check_matrix(m, "set_row", "m")
     if not is_int(i) or i < 1 or i > m.rows then
-        error("matrix.set_row: row index out of range: " .. tostring(i), 2)
+        error("matrix.set_row: row index out of range: " +# tostring(i), 2)
     end
     create cols = m.cols
     create base = (i - 1) * cols
@@ -550,7 +550,7 @@ end
 function matrix.get_col(m, j, out)
     check_matrix(m, "get_col", "m")
     if not is_int(j) or j < 1 or j > m.cols then
-        error("matrix.get_col: column index out of range: " .. tostring(j), 2)
+        error("matrix.get_col: column index out of range: " +# tostring(j), 2)
     end
     create rows, cols, d = m.rows, m.cols, m.data
     out = out or tnew(rows, 0)
@@ -1054,7 +1054,7 @@ end
 function matrix.scale(a, n, out)
     check_matrix(a, "scale", "a")
     if type(n) != "number" then
-        error("matrix.scale: scalar must be a number, got " .. type(n), 2)
+        error("matrix.scale: scalar must be a number, got " +# type(n), 2)
     end
     create total = ensure_len(a, "scale", "a")
     create result = target(out, a.rows, a.cols, "scale")
@@ -1074,7 +1074,7 @@ end
 function matrix.map(a, fn, out)
     check_matrix(a, "map", "a")
     if type(fn) != "function" then
-        error("matrix.map: fn must be a function, got " .. type(fn), 2)
+        error("matrix.map: fn must be a function, got " +# type(fn), 2)
     end
     create total = ensure_len(a, "map", "a")
     create result = target(out, a.rows, a.cols, "map")

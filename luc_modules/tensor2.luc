@@ -41,7 +41,7 @@ end
 
 function Tensor.new(data_matrix, children, op, ctx)
     if type(data_matrix) != "table" or type(data_matrix.data) != "table" then
-        error("Tensor.new: expected a matrix, got " .. type(data_matrix), 2)
+        error("Tensor.new: expected a matrix, got " +# type(data_matrix), 2)
     end
     return out_node(data_matrix, children, op or "leaf", ctx)
 end
@@ -79,7 +79,7 @@ end
 function Tensor.from(t)
     t = matrix.to_table(t)   -- accept LUC lists too
     if type(t) != "table" then
-        error("Tensor.from: expected a table, got " .. type(t), 2)
+        error("Tensor.from: expected a table, got " +# type(t), 2)
     end
     if type(t[1]) != "table" then
         create n = len(t)
@@ -243,7 +243,7 @@ end
 
 function Tensor.scale(a, s)
     if type(s) != "number" then
-        error("Tensor.scale: scalar must be a number, got " .. type(s), 2)
+        error("Tensor.scale: scalar must be a number, got " +# type(s), 2)
     end
     return out_node(matrix.scale(a.data, s), { 1:  a  }, "scale", s)
 end
@@ -618,7 +618,7 @@ function Tensor.rope(a, cos_rows, sin_rows, npairs)
 
         create c, s = cos_rows[i], sin_rows[i]
         if c == nil or s == nil then
-            error("Tensor.rope: no cached angles for row " .. i, 2)
+            error("Tensor.rope: no cached angles for row " +# i, 2)
         end
         if len(c) < npairs or len(s) < npairs then
             error(sformat("Tensor.rope: row %d has %d angles but %d pairs are needed",

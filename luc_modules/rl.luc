@@ -1,0 +1,656 @@
+-- rl: reinforcement learning for lanternl, made to be easy.
+--
+-- You describe YOUR game with a few functions; lanternl does the learning (DQN).
+--
+--   import ai
+--   create game = ai.rl.env({
+--       "actions": ["left", "right", "straight"],   -- or a number: 3 -> actions 0, 1, 2
+--       "reset":   function() ... end,              -- start a new round
+--       "observe": function() return [ ... ] end,   -- what the AI sees: a list of numbers (about -1..1)
+--       "step":    function(action) ... return reward, done end,
+--       "draw":    function(info) ... end,          -- optional: draw one frame (window)
+--       "running": function() return true end       -- optional: false stops training (window closed)
+--   })
+--   create agent = ai.rl.agent(game)                 -- sensible defaults
+--   agent:train({ "episodes": 300 })
+--   agent:save("racer.rl")
+--   agent:play()                                     -- watch it with draw()
+--
+-- Helpers
+--   ai.rl.rays(x, y, angle, hit, opts)  distance sensors (0 = touching, 1 = nothing in range)
+--   ai.rl.norm(v, lo, hi)               map v from [lo, hi] to [-1, 1]
+--   ai.rl.load(path, env)               load a saved agent
+--
+-- Agent options (all optional)
+--   hidden = [64, 64]   layers of the network       lr = 0.001         gamma = 0.99
+--   epsilon = 1.0 -> epsilon_min = 0.05 over epsilon_steps = 20000 (exploring -> exploiting)
+--   memory = 50000      batch = 64                  learn_every = 2    learn_start = 1000
+--   target_every = 1000 max_steps = 1000 (steps per episode)            seed = nil
+
+create sformat = string.format
+create floor, sqrt, exp, abs = math.floor, math.sqrt, math.exp, math.abs
+create cos, sin = math.cos, math.sin
+
+create RL = {}
+
+-- ---------------------------------------------------------------- small helpers
+create function to1(v, what)
+    -- list (0-based) or 1-based table of numbers -> new 1-based table
+    create out = {}
+    if type(v) == "list" then
+        create i = 0
+        while i < len(v) do out[i + 1] = v[i] i = i + 1 end
+    elseif type(v) == "table" then
+        create i = 1
+        while v[i] != nil do out[i] = v[i] i = i + 1 end
+    elseif type(v) == "number" then
+        out[1] = v
+    else
+        error(sformat("ai.rl: %s must return a list of numbers, got %s", what, type(v)), 0)
+    end
+    create i = 1
+    while i <= len(out) do
+        if type(out[i]) != "number" or out[i] != out[i] then
+            error(sformat("ai.rl: %s returned a non-number at position %d (%s)", what, i, tostring(out[i])), 0)
+        end
+        i = i + 1
+    end
+    return out
+end
+
+function RL.norm(v, lo, hi)
+    if hi == lo then return 0 end
+    create t = (v - lo) / (hi - lo) * 2 - 1
+    if t < -1 then return -1 end
+    if t > 1 then return 1 end
+    return t
+end
+
+--- Distance sensors. hit(px, py) -> true where the car can't go.
+--- opts: count = 5, spread = 120 (degrees, total fan), range = 200, step = range / 25
+--- angle is in radians (0 = right, pi/2 = down in screen coordinates).
+--- Returns a 0-based list of numbers in [0, 1] (1 = nothing within range).
+function RL.rays(x, y, angle, hit, opts)
+    opts = opts or {}
+    create count = opts.count or 5
+    create spread = (opts.spread or 120) * math.pi / 180
+    create range = opts.range or 200
+    create step = opts.step or (range / 25)
+    create out = []
+    create i = 0
+    while i < count do
+        create a = angle
+        if count > 1 then a = angle - spread / 2 + spread * i / (count - 1) end
+        create dx, dy = cos(a), sin(a)
+        create d = step
+        create found = range
+        while d <= range do
+            if hit(x + dx * d, y + dy * d) then
+                -- refine between d - step and d
+                create lo, hi = d - step, d
+                create k = 0
+                while k < 4 do
+                    create mid = (lo + hi) / 2
+                    if hit(x + dx * mid, y + dy * mid) then hi = mid else lo = mid end
+                    k = k + 1
+                end
+                found = hi
+                break
+            end
+            d = d + step
+        end
+        out.append(found / range)
+        i = i + 1
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------- environment
+function RL.env(spec)
+    if type(spec) != "table" then error("ai.rl.env: expected a table { actions, reset, observe, step }", 2) end
+    repeat k in ["reset", "observe", "step"] do
+        if type(spec[k]) != "function" then
+            error(sformat("ai.rl.env: '%s' must be a function", k), 2)
+        end
+    end
+    create E = { "spec":  spec, "names":  {}, "n_actions":  0 }
+    create acts = spec.actions
+    if type(acts) == "number" then
+        if acts < 2 or acts != floor(acts) then error("ai.rl.env: 'actions' must be 2 or more", 2) end
+        E.n_actions = acts
+        create i = 1
+        while i <= acts do E.names[i] = i - 1 i = i + 1 end
+    elseif type(acts) == "list" or type(acts) == "table" then
+        E.names = {}
+        create i = 0
+        if type(acts) == "list" then
+            while i < len(acts) do E.names[i + 1] = acts[i] i = i + 1 end
+        else
+            i = 1
+            while acts[i] != nil do E.names[i] = acts[i] i = i + 1 end
+        end
+        E.n_actions = len(E.names)
+        if E.n_actions < 2 then error("ai.rl.env: give at least 2 actions", 2) end
+    else
+        error("ai.rl.env: 'actions' must be a list of names or a number", 2)
+    end
+
+    function E:reset()
+        spec.reset()
+        return to1(spec.observe(), "observe()")
+    end
+    function E:observe() return to1(spec.observe(), "observe()") end
+    function E:step(ai)                      -- ai: 1-based action index
+        create r, done = spec.step(E.names[ai])
+        if type(r) != "number" or r != r then
+            error(sformat("ai.rl: step() must return a number reward first, got %s", tostring(r)), 0)
+        end
+        return r, done and true or false
+    end
+    function E:draw(info)
+        if type(spec.draw) == "function" then spec.draw(info) end
+    end
+    function E:running()
+        if type(spec.running) == "function" then return spec.running() != false end
+        return true
+    end
+    function E:progress(info)
+        if type(spec.progress) == "function" then spec.progress(info) end
+    end
+    create o = E:reset()
+    E.n_obs = len(o)
+    if E.n_obs < 1 then error("ai.rl.env: observe() returned an empty list", 2) end
+    return E
+end
+
+-- ---------------------------------------------------------------- tiny MLP (ReLU, Adam)
+create function net_new(sizes, rnd)
+    create N = { "sizes":  sizes, "W":  {}, "b":  {}, "L":  len(sizes) - 1, "t":  0 }
+    create l = 1
+    while l <= N.L do
+        create nin, nout = sizes[l], sizes[l + 1]
+        create w = {}
+        create sd = sqrt(2 / nin)
+        if l == N.L then sd = sqrt(1 / nin) * 0.5 end
+        create i = 1
+        while i <= nin * nout do
+            -- Box-Muller
+            create u1, u2 = rnd(), rnd()
+            if u1 < 1e-12 then u1 = 1e-12 end
+            w[i] = sqrt(-2 * math.log(u1)) * cos(2 * math.pi * u2) * sd
+            i = i + 1
+        end
+        create b = {}
+        i = 1
+        while i <= nout do b[i] = 0 i = i + 1 end
+        N.W[l], N.b[l] = w, b
+        l = l + 1
+    end
+    return N
+end
+
+create function zeros_like(N)
+    create gW, gb = {}, {}
+    create l = 1
+    while l <= N.L do
+        create w, b = {}, {}
+        create i = 1
+        while i <= len(N.W[l]) do w[i] = 0 i = i + 1 end
+        i = 1
+        while i <= len(N.b[l]) do b[i] = 0 i = i + 1 end
+        gW[l], gb[l] = w, b
+        l = l + 1
+    end
+    return gW, gb
+end
+
+create function net_copy(N)
+    create C = { "sizes":  N.sizes, "W":  {}, "b":  {}, "L":  N.L, "t":  0 }
+    create l = 1
+    while l <= N.L do
+        create w, b = {}, {}
+        create i = 1
+        while i <= len(N.W[l]) do w[i] = N.W[l][i] i = i + 1 end
+        i = 1
+        while i <= len(N.b[l]) do b[i] = N.b[l][i] i = i + 1 end
+        C.W[l], C.b[l] = w, b
+        l = l + 1
+    end
+    return C
+end
+
+create function net_assign(dst, src)
+    create l = 1
+    while l <= src.L do
+        create dw, sw = dst.W[l], src.W[l]
+        create i = 1
+        while i <= len(sw) do dw[i] = sw[i] i = i + 1 end
+        create db, sb = dst.b[l], src.b[l]
+        i = 1
+        while i <= len(sb) do db[i] = sb[i] i = i + 1 end
+        l = l + 1
+    end
+end
+
+-- forward; returns outputs and (if keep) the activations of every layer
+create function net_forward(N, x, keep)
+    create acts = nil
+    if keep then acts = { 1:  x  } end
+    create a = x
+    create l = 1
+    while l <= N.L do
+        create nin, nout = N.sizes[l], N.sizes[l + 1]
+        create w, b = N.W[l], N.b[l]
+        create z = {}
+        create last = (l == N.L)
+        create o = 1
+        while o <= nout do
+            create s = b[o]
+            create base = (o - 1) * nin
+            create i = 1
+            while i <= nin do s = s + w[base + i] * a[i] i = i + 1 end
+            if not last and s < 0 then s = 0 end
+            z[o] = s
+            o = o + 1
+        end
+        a = z
+        if keep then acts[l + 1] = a end
+        l = l + 1
+    end
+    return a, acts
+end
+
+-- backprop dL/dout (gout, 1-based) through the cached activations, accumulating into gW/gb
+create function net_backward(N, acts, gout, gW, gb)
+    create g = gout
+    create l = N.L
+    while l >= 1 do
+        create nin, nout = N.sizes[l], N.sizes[l + 1]
+        create w = N.W[l]
+        create ain = acts[l]
+        create gw, gbb = gW[l], gb[l]
+        create gin = nil
+        if l > 1 then
+            gin = {}
+            create i = 1
+            while i <= nin do gin[i] = 0 i = i + 1 end
+        end
+        create o = 1
+        while o <= nout do
+            create go = g[o]
+            if go != 0 then
+                gbb[o] = gbb[o] + go
+                create base = (o - 1) * nin
+                create i = 1
+                while i <= nin do
+                    gw[base + i] = gw[base + i] + go * ain[i]
+                    if gin then gin[i] = gin[i] + go * w[base + i] end
+                    i = i + 1
+                end
+            end
+            o = o + 1
+        end
+        if gin then
+            -- ReLU of the layer below: its output is ain (= acts[l])
+            create i = 1
+            while i <= nin do
+                if ain[i] <= 0 then gin[i] = 0 end
+                i = i + 1
+            end
+        end
+        g = gin
+        l = l - 1
+    end
+end
+
+create function adam_step(N, gW, gb, opt, lr, scale)
+    if not opt.mW then opt.mW, opt.mb = zeros_like(N) opt.vW, opt.vb = zeros_like(N) end
+    opt.t = (opt.t or 0) + 1
+    create b1, b2, eps = 0.9, 0.999, 1e-8
+    create c1, c2 = 1 - b1 ^ opt.t, 1 - b2 ^ opt.t
+    create function upd(p, g, m, v)
+        create i = 1
+        while i <= len(p) do
+            create gi = g[i] * scale
+            if gi > 10 then gi = 10 elseif gi < -10 then gi = -10 end
+            m[i] = b1 * m[i] + (1 - b1) * gi
+            v[i] = b2 * v[i] + (1 - b2) * gi * gi
+            p[i] = p[i] - lr * (m[i] / c1) / (sqrt(v[i] / c2) + eps)
+            g[i] = 0
+            i = i + 1
+        end
+    end
+    create l = 1
+    while l <= N.L do
+        upd(N.W[l], gW[l], opt.mW[l], opt.vW[l])
+        upd(N.b[l], gb[l], opt.mb[l], opt.vb[l])
+        l = l + 1
+    end
+end
+
+-- ---------------------------------------------------------------- agent (DQN)
+create DEFAULTS = { "method":  "dqn", "lr":  0.001, "gamma":  0.99, "epsilon":  1.0, "epsilon_min":  0.05, "epsilon_steps":  20000, "memory":  50000, "batch":  64, "learn_every":  2, "learn_start":  1000, "target_every":  1000, "max_steps":  1000 }
+
+create function make_rng(seed)
+    if seed == nil then return math.random end
+    -- small LCG so a seed gives the same run every time
+    create st = floor(seed) % 2147483647
+    if st <= 0 then st = st + 2147483646 end
+    return function()
+        st = (st * 48271) % 2147483647
+        return st / 2147483647
+    end
+end
+
+create function build_agent(env, opts, sizes)
+    create A = { "env":  env, "opts":  opts, "steps":  0, "episodes":  0, "history":  {}, "best":  -math.huge, "learn_steps":  0 }
+    A.rnd = make_rng(opts.seed)
+    A.net = net_new(sizes, A.rnd)
+    A.target = net_copy(A.net)
+    A.gW, A.gb = zeros_like(A.net)
+    A.opt = {}
+    -- replay memory (ring buffer)
+    A.mem = { "s":  {}, "a":  {}, "r":  {}, "s2":  {}, "d":  {}, "n":  0, "pos":  0 }
+
+    function A:epsilon()
+        create o = A.opts
+        create f = A.steps / o.epsilon_steps
+        if f > 1 then f = 1 end
+        return o.epsilon + (o.epsilon_min - o.epsilon) * f
+    end
+
+    function A:q(obs)
+        return net_forward(A.net, obs, false)
+    end
+
+    -- best action for an observation (1-based index); explore = use epsilon-greedy
+    function A:choose(obs, explore)
+        if explore and A.rnd() < A:epsilon() then
+            return floor(A.rnd() * A.env.n_actions) + 1
+        end
+        create q = net_forward(A.net, obs, false)
+        create best, bi = q[1], 1
+        create i = 2
+        while i <= len(q) do
+            if q[i] > best then best, bi = q[i], i end
+            i = i + 1
+        end
+        return bi
+    end
+
+    --- public: action NAME for an observation (list), greedy
+    function A:act(obs)
+        create o1 = to1(obs, "act()")
+        create bi = A:choose(o1, false)
+        return A.env.names[bi]
+    end
+
+    function A:remember(s, a, r, s2, done)
+        create M = A.mem
+        M.pos = M.pos % A.opts.memory + 1
+        M.s[M.pos], M.a[M.pos], M.r[M.pos], M.s2[M.pos], M.d[M.pos] = s, a, r, s2, done
+        if M.n < A.opts.memory then M.n = M.n + 1 end
+    end
+
+    function A:learn()
+        create M = A.mem
+        create bs = A.opts.batch
+        if M.n < bs then return nil end
+        create gamma = A.opts.gamma
+        create total = 0
+        create k = 1
+        while k <= bs do
+            create j = floor(A.rnd() * M.n) + 1
+            create target = M.r[j]
+            if not M.d[j] then
+                -- double DQN: online net picks the action, target net scores it
+                create qn = net_forward(A.net, M.s2[j], false)
+                create bi = 1
+                create i = 2
+                while i <= len(qn) do if qn[i] > qn[bi] then bi = i end i = i + 1 end
+                create qt = net_forward(A.target, M.s2[j], false)
+                target = target + gamma * qt[bi]
+            end
+            create q, acts = net_forward(A.net, M.s[j], true)
+            create err = q[M.a[j]] - target
+            -- Huber loss gradient
+            create g = err
+            if g > 1 then g = 1 elseif g < -1 then g = -1 end
+            total = total + abs(err)
+            create gout = {}
+            create i = 1
+            while i <= len(q) do gout[i] = 0 i = i + 1 end
+            gout[M.a[j]] = g
+            net_backward(A.net, acts, gout, A.gW, A.gb)
+            k = k + 1
+        end
+        adam_step(A.net, A.gW, A.gb, A.opt, A.opts.lr, 1 / bs)
+        A.learn_steps = A.learn_steps + 1
+        return total / bs
+    end
+
+    --- train(opts): episodes = 300, show_every = 10 (draw one episode in every N; 0 = never),
+    ---   print_every = 10, stop_at = nil (stop when the average reward of the last 20 reaches it),
+    ---   on_episode = function(info) ... end
+    function A:train(t)
+        t = t or {}
+        create episodes = t.episodes or 300
+        create show_every = t.show_every
+        if show_every == nil then show_every = 10 end
+        create print_every = t.print_every or 10
+        create o = A.opts
+        create stalled_hint = false
+        create start_ep = A.episodes
+        create t0 = os.clock()
+        create stopped = nil
+        while A.episodes - start_ep < episodes do
+            if not A.env:running() then stopped = "window closed" break end
+            A.episodes = A.episodes + 1
+            create ep = A.episodes
+            create showing = show_every > 0 and (ep % show_every == 0)
+            create s = A.env:reset()
+            if len(s) != A.env.n_obs then
+                error(sformat("ai.rl: observe() gave %d numbers, but %d at the start; it must always give the same count",
+                    len(s), A.env.n_obs), 0)
+            end
+            create total = 0
+            create n = 0
+            while n < o.max_steps do
+                create a = A:choose(s, true)
+                create r, done = A.env:step(a)
+                create s2 = A.env:observe()
+                if len(s2) != A.env.n_obs then
+                    error(sformat("ai.rl: observe() gave %d numbers, expected %d", len(s2), A.env.n_obs), 0)
+                end
+                n = n + 1
+                -- running out of steps is not "game over": keep bootstrapping from s2
+                A:remember(s, a, r, s2, done)
+                A.steps = A.steps + 1
+                total = total + r
+                if A.steps >= o.learn_start and A.steps % o.learn_every == 0 then A:learn() end
+                if A.steps % o.target_every == 0 then net_assign(A.target, A.net) end
+                if showing then
+                    A.env:draw({ "episode":  ep, "step":  n, "reward":  total, "epsilon":  A:epsilon(), "training":  true  })
+                    if not A.env:running() then stopped = "window closed" break end
+                elseif n % 200 == 0 and not A.env:running() then
+                    stopped = "window closed" break
+                end
+                s = s2
+                if done then break end
+            end
+            A.history[len(A.history) + 1] = total
+            if total > A.best then A.best = total end
+            create avg = A:average(20)
+            create info = { "episode":  ep, "reward":  total, "average":  avg, "best":  A.best, "steps":  n, "epsilon":  A:epsilon() }
+            A.env:progress(info)
+            if type(t.on_episode) == "function" then t.on_episode(info) end
+            if print_every > 0 and ep % print_every == 0 then
+                print(sformat("[rl] episode %4d | reward %8.2f | avg20 %8.2f | best %8.2f | explore %3d%% | %.0fs",
+                    ep, total, avg, A.best, floor(A:epsilon() * 100 + 0.5), os.clock() - t0))
+            end
+            if not stalled_hint and len(A.history) >= 150 and A.steps > o.epsilon_steps then
+                if A:average(50) <= A:average_at(len(A.history) - 100, 50) + 1e-9 then
+                    stalled_hint = true
+                    print("[rl] hint: the reward has not improved for 100 episodes. Try a reward that grows a "
+                        +# "little for every bit of progress (not only at the finish), and keep observe() "
+                        +# "values around -1..1.")
+                end
+            end
+            if stopped then break end
+            if t.stop_at != nil and len(A.history) >= 20 and avg >= t.stop_at then
+                print(sformat("[rl] reached average %.2f >= %.2f, stopping", avg, t.stop_at))
+                break
+            end
+        end
+        if stopped then print("[rl] training stopped: " +# stopped) end
+        return A
+    end
+
+    function A:average(n)
+        return A:average_at(len(A.history), n)
+    end
+    function A:average_at(last, n)
+        create s, c = 0, 0
+        create i = last
+        while i >= 1 and c < n do s = s + A.history[i] c = c + 1 i = i - 1 end
+        if c == 0 then return 0 end
+        return s / c
+    end
+
+    --- play(opts): run the trained agent with draw(); episodes = 1 (0 = until the window closes)
+    function A:play(t)
+        t = t or {}
+        create episodes = t.episodes or 1
+        create e = 0
+        create last = 0
+        while (episodes == 0 or e < episodes) and A.env:running() do
+            e = e + 1
+            create s = A.env:reset()
+            create total, n = 0, 0
+            while n < (t.max_steps or A.opts.max_steps) do
+                create r, done = A.env:step(A:choose(s, false))
+                total = total + r
+                n = n + 1
+                A.env:draw({ "episode":  e, "step":  n, "reward":  total, "training":  false  })
+                if not A.env:running() then break end
+                s = A.env:observe()
+                if done then break end
+            end
+            last = total
+        end
+        return last
+    end
+
+    function A:save(path)
+        create f, err = io.open(path, "w")
+        if not f then error("ai.rl: cannot save to " +# path +# ": " +# tostring(err), 2) end
+        create parts = {}
+        create l = 1
+        while l <= len(sizes) do parts[l] = tostring(sizes[l]) l = l + 1 end
+        f:write("lanternl-rl 1\n")
+        f:write("sizes " +# table.concat(parts, " ") +# "\n")
+        f:write(sformat("progress %d %d\n", A.steps, A.episodes))
+        l = 1
+        while l <= A.net.L do
+            create vals = {}
+            create i = 1
+            while i <= len(A.net.W[l]) do vals[i] = sformat("%.9g", A.net.W[l][i]) i = i + 1 end
+            f:write("W " +# table.concat(vals, " ") +# "\n")
+            vals = {}
+            i = 1
+            while i <= len(A.net.b[l]) do vals[i] = sformat("%.9g", A.net.b[l][i]) i = i + 1 end
+            f:write("b " +# table.concat(vals, " ") +# "\n")
+            l = l + 1
+        end
+        f:close()
+        return true
+    end
+
+    return A
+end
+
+create function merge_opts(opts)
+    opts = opts or {}
+    create o = {}
+    repeat k, v in DEFAULTS do o[k] = v end
+    repeat k, v in opts do
+        if DEFAULTS[k] == nil and k != "hidden" and k != "seed" then
+            print(sformat("[rl] warning: unknown agent option '%s' is ignored", tostring(k)))
+        end
+        o[k] = v
+    end
+    if o.method != "dqn" then
+        error(sformat("ai.rl.agent: method '%s' is not available yet (use 'dqn')", tostring(o.method)), 3)
+    end
+    return o
+end
+
+create function hidden_sizes(env, h)
+    create sizes = { 1:  env.n_obs  }
+    if h == nil then h = [64, 64] end
+    create hs = to1(h, "hidden")
+    create i = 1
+    while i <= len(hs) do
+        if hs[i] < 1 or hs[i] != floor(hs[i]) then error("ai.rl.agent: 'hidden' must be whole numbers > 0", 3) end
+        sizes[len(sizes) + 1] = hs[i]
+        i = i + 1
+    end
+    sizes[len(sizes) + 1] = env.n_actions
+    return sizes
+end
+
+function RL.agent(env, opts)
+    if type(env) != "table" or env.n_actions == nil then
+        error("ai.rl.agent: first argument must come from ai.rl.env({...})", 2)
+    end
+    create o = merge_opts(opts)
+    return build_agent(env, o, hidden_sizes(env, o.hidden))
+end
+
+function RL.load(path, env, opts)
+    create f, err = io.open(path, "r")
+    if not f then error("ai.rl.load: cannot open " +# path +# ": " +# tostring(err), 2) end
+    create text = f:read("a")
+    f:close()
+    create lines = {}
+    create it = string.gmatch(text, "[^\n]+")
+    create ln = it()
+    while ln != nil do lines[len(lines) + 1] = ln ln = it() end
+    if lines[1] != "lanternl-rl 1" then error("ai.rl.load: " +# path +# " is not a saved rl agent", 2) end
+    create function nums(s, skip)
+        create out = {}
+        create w = string.gmatch(s, "%S+")
+        create tok = w()
+        create k = 0
+        while tok != nil do
+            k = k + 1
+            if k > skip then out[len(out) + 1] = tonumber(tok) end
+            tok = w()
+        end
+        return out
+    end
+    create sizes = nums(lines[2], 1)
+    if sizes[1] != env.n_obs or sizes[len(sizes)] != env.n_actions then
+        error(sformat("ai.rl.load: the saved agent sees %d numbers and has %d actions, this game has %d and %d",
+            sizes[1], sizes[len(sizes)], env.n_obs, env.n_actions), 2)
+    end
+    create o = merge_opts(opts)
+    create A = build_agent(env, o, sizes)
+    create pr = nums(lines[3], 1)
+    A.steps, A.episodes = pr[1] or 0, pr[2] or 0
+    create l = 1
+    create li = 4
+    while l <= A.net.L do
+        create w, b = nums(lines[li], 1), nums(lines[li + 1], 1)
+        if len(w) != len(A.net.W[l]) or len(b) != len(A.net.b[l]) then
+            error("ai.rl.load: " +# path +# " is damaged (layer " +# l +# ")", 2)
+        end
+        A.net.W[l], A.net.b[l] = w, b
+        li = li + 2
+        l = l + 1
+    end
+    A.target = net_copy(A.net)
+    return A
+end
+
+return RL

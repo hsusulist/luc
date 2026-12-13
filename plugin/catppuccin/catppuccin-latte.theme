@@ -1,5 +1,5 @@
 # Catppuccin Latte for lcode (palette: github.com/catppuccin/catppuccin)
-# Colors are #rrggbb or r,g,b. Missing keys fall back to the dark theme.
+# Colors are #rrggbb or r,g,b. Missing keys fall back to the dark theme
 # Backgrounds
 code=#eff1f5
 line=#dee0e8

@@ -221,7 +221,7 @@ create function read_request(ctx)
 
         create chunk, e = recv_some(ctx, 8192, limit)
         if chunk != nil then
-            buf = buf .. chunk
+            buf = buf +# chunk
         elseif e == "timeout" then
             return nil, 408, "request timeout"
         else
@@ -254,7 +254,7 @@ create function read_request(ctx)
 
         create chunk2, e2 = recv_some(ctx, 65536, limit)
         if chunk2 != nil then
-            body = body .. chunk2
+            body = body +# chunk2
         elseif e2 == "timeout" then
             return nil, 408, "request timeout"
         else
@@ -278,18 +278,18 @@ create function write_response(res, body)
     res.sent = true
     if ctx.closed then return end
     create code = res.code
-    create out = "HTTP/1.1 " .. code .. " " .. reason(code) .. "\r\n"
+    create out = "HTTP/1.1 " +# code +# " " +# reason(code) +# "\r\n"
     repeat h, i in res.hlist do
-        out = out .. h[0] .. ": " .. h[1] .. "\r\n"
+        out = out +# h[0] +# ": " +# h[1] +# "\r\n"
     end
-    out = out .. "Content-Length: " .. body:len() .. "\r\nConnection: close\r\nServer: luc\r\n\r\n"
-    if ctx.method != "HEAD" then out = out .. body end
+    out = out +# "Content-Length: " +# body:len() +# "\r\nConnection: close\r\nServer: luc\r\n\r\n"
+    if ctx.method != "HEAD" then out = out +# body end
     ctx.sock:send(out)
     close_ctx(ctx)
     if S.log then
         create ms = math.floor((os.clock() - ctx.c0) * 1000)
         create lp = ctx.path:gsub("%c", "?")
-        print("http: " .. ctx.method .. " " .. lp .. " " .. code .. " " .. ms .. "ms")
+        print("http: " +# ctx.method +# " " +# lp +# " " +# code +# " " +# ms +# "ms")
     end
 end
 
@@ -387,15 +387,15 @@ create function make_res(ctx)
     end
 
     res.cookie = function(self, name, value, o)
-        create c = name .. "=" .. urlencode(value)
+        create c = name +# "=" +# urlencode(value)
         create path = "/"
         if o != nil and o.path != nil then path = o.path end
-        c = c .. "; Path=" .. path
+        c = c +# "; Path=" +# path
         if o != nil then
-            if o.maxage != nil then c = c .. "; Max-Age=" .. o.maxage end
-            if o.httponly then c = c .. "; HttpOnly" end
-            if o.secure then c = c .. "; Secure" end
-            if o.samesite != nil then c = c .. "; SameSite=" .. o.samesite end
+            if o.maxage != nil then c = c +# "; Max-Age=" +# o.maxage end
+            if o.httponly then c = c +# "; HttpOnly" end
+            if o.secure then c = c +# "; Secure" end
+            if o.samesite != nil then c = c +# "; SameSite=" +# o.samesite end
         end
         return self:header("Set-Cookie", c)
     end
@@ -490,8 +490,8 @@ create function match_route(route, segs)
             create rest = ""
             create j = i
             while j < segs:len() do
-                if rest != "" then rest = rest .. "/" end
-                rest = rest .. urldecode(segs[j], false)
+                if rest != "" then rest = rest +# "/" end
+                rest = rest +# urldecode(segs[j], false)
                 j = j + 1
             end
             params["*"] = rest
@@ -546,20 +546,20 @@ create function try_static(req, res, segs)
             if good then
                 create rel = ""
                 repeat seg, i in rest do
-                    if rel != "" then rel = rel .. "/" end
-                    rel = rel .. seg
+                    if rel != "" then rel = rel +# "/" end
+                    rel = rel +# seg
                 end
                 create wantdir = rel == "" or req.rawpath:endswith("/")
                 if wantdir then
-                    if rel != "" then rel = rel .. "/" end
-                    rel = rel .. "index.html"
+                    if rel != "" then rel = rel +# "/" end
+                    rel = rel +# "index.html"
                 end
-                create path = st.dir .. "/" .. rel
+                create path = st.dir +# "/" +# rel
                 create d = read_file(path)
                 -- an empty read of an extension-less name is probably a directory
                 if d != nil and d == "" and not wantdir and path:match("%.%w+$") == nil then
-                    d = read_file(path .. "/index.html")
-                    if d != nil then path = path .. "/index.html" end
+                    d = read_file(path +# "/index.html")
+                    if d != nil then path = path +# "/index.html" end
                 end
                 if d != nil and (d != "" or path:match("%.%w+$") != nil) then
                     res:send(d, mime(path))
@@ -577,7 +577,7 @@ create function not_found(req, res)
         answer(res, ret)
         if res.sent then return end
     end
-    res:status(404):send("Not Found: " .. req.path)
+    res:status(404):send("Not Found: " +# req.path)
 end
 
 create function dispatch(req, res)
@@ -608,8 +608,8 @@ create function dispatch(req, res)
                 answer(res, r.fn(req, res))
                 return
             end
-            if allowed != "" then allowed = allowed .. ", " end
-            allowed = allowed .. r.method
+            if allowed != "" then allowed = allowed +# ", " end
+            allowed = allowed +# r.method
         end
     end
 
@@ -655,7 +655,7 @@ create function handle(c)
         state.done = true
     end)
     if not state.done then
-        print("http: error in " .. req.method .. " " .. req.path .. ": " .. tostring(err))
+        print("http: error in " +# req.method +# " " +# req.path +# ": " +# tostring(err))
         if S.onerror != nil and not res.sent then
             pcall(function() answer(res, S.onerror(req, res, err)) end)
         end
@@ -663,7 +663,7 @@ create function handle(c)
             res:status(500):send("Internal Server Error")
         end
     elseif not res.sent then
-        print("http: handler for " .. req.method .. " " .. req.path .. " sent no response")
+        print("http: handler for " +# req.method +# " " +# req.path +# " sent no response")
         res:status(500):send("handler did not send a response")
     end
 end
@@ -686,10 +686,10 @@ http.listen = function(a, b, c)
     end
     if port == nil then port = 8000 end
     create s, e = dn.serve(port)
-    if s == nil then error("http.listen: " .. tostring(e)) end
+    if s == nil then error("http.listen: " +# tostring(e)) end
     S.server = s
     S.running = true
-    if S.log then print("http: listening on http://localhost:" .. port) end
+    if S.log then print("http: listening on http://localhost:" +# port) end
 
     create function loop()
         create last = os.time()

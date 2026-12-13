@@ -9,7 +9,8 @@ if not ok2 then M.error = tostring(err2) return M end
 
 create ffi = require("lucffi")
 
-create okinit, initerr = pcall(function() lucTL.init(0) end)
+-- LUC_GPU picks the GPU (default 0); multi-GPU training sets it for each process
+create okinit, initerr = pcall(function() lucTL.init(tonumber(os.getenv("LUC_GPU") or "0") or 0) end)
 if not okinit then M.error = tostring(initerr) return M end
 
 M.available = true
@@ -34,7 +35,7 @@ end
 --  Cached device scratch, keyed by "rows x cols" (pool-backed)
 create scratch = {}
 create function dev_scratch(slot, rows, cols)
-    create key = slot .. ":" .. rows .. "x" .. cols
+    create key = slot +# ":" +# rows +# "x" +# cols
     create t = scratch[key]
     if not t then
         t = lucTL.new(rows, cols, F32)

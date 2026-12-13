@@ -6,12 +6,12 @@ end
 
 create function letter_to_binary(letter)
     if not is_english_letter(letter) then
-        error("letter_to_binary: expected an English letter, got " .. tostring(letter), 2)
+        error("letter_to_binary: expected an English letter, got " +# tostring(letter), 2)
     end
     create code = string.byte(letter)
     create bits = ""
     repeat -1, 7 as i do
-        bits = bits .. tostring(math.floor(code / (2 ^ i)) % 2)
+        bits = bits +# tostring(math.floor(code / (2 ^ i)) % 2)
     end
     return bits
 end

@@ -4,9 +4,26 @@
 
 import discord("bot")
 
-create p1 = bot.embed:create({"title": "Shop 1/2", "description": "Page 1", "color": "0x00ff00"})
-p1:add_field({"name": "!ping", "value": "pong command", "inline": false})
-create p2 = bot.embed:create({"title": "Shop 2/2", "description": "Page 2", "color": "0x0099ff"})
+create preset page1()
+    title: Shop 1/2
+    description: Page 1
+    color: 0x00ff00
+end
+
+create preset page2()
+    title: Shop 2/2
+    description: Page 2
+    color: 0x0099ff
+end
+
+create p1 = bot.embed:create(preset.page1())
+p1:add_field(preset.p1())
+create preset p1()
+    name: !ping,
+    value: "pong command",
+    inline: false
+end
+create p2 = bot.embed:create(preset.page2())
 p2:add_field({"name": "!help", "value": "shows this", "inline": false})
 
 create buttons = bot.buttons
@@ -18,7 +35,7 @@ buttons:new("Prev", p2)
 create sel = bot.select
 sel:new("food", p1, [{"label": "Pho", "value": "pho"}, {"label": "Bun Bo", "value": "bunbo"}], "Chon mon:")
 
-create token = bot.token("TOKEN_HERE")
+create token = "TOKEN_HERE"
 create cmd = bot.slash
 cmd.new("shop", "gobal")
 

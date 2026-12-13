@@ -1,0 +1,415 @@
+-- Evolution race: many AI cars race at once. The ones that get farthest (and finish
+-- fastest) are copied into the next generation with small random changes; a few brand
+-- new cars join every round. Over the generations they learn to drive fast.
+--   luc "demos/ai_libaries/ai_evolve_race.luc"          (needs: luc install -p window)
+--
+-- Keys:  F = fast mode (draws only every 10th frame)   S = save the best brain
+--        ESC = quit (the best brain is saved to race_best.txt; it is loaded next time)
+import window
+
+create WW, WH = 900, 560
+create POP        = 150        -- cars per generation
+create ELITE      = 50         -- best cars copied unchanged
+create NEW_CARS   = 50         -- brand new random cars each generation
+create MUTATE     = 0.15      -- how strongly the copies are changed
+create MAX_FRAMES = 2400      -- time limit for one race (60 frames = 1 second)
+create MAX_SPEED, ACCEL, TURN = 8, 0.25, 0.09
+create RAYS, SPREAD, RANGE = 5, 140 * math.pi / 180, 170
+create SIZES = [RAYS + 1, 10, 2]   -- sensors + speed -> 10 neurons -> steer, gas
+create SAVE_FILE = "race_best.txt"
+create HALF_W = 34                 -- half the road width
+
+create function px(v) return math.floor(v + 0.5) end
+
+-- ------------------------------------------------------------------ track
+-- the middle of the road; change these points to make your own track (it loops)
+create POINTS = [[110, 470], [95, 260], [150, 110], [270, 80], [350, 160], [330, 280],
+                 [420, 340], [520, 280], [540, 150], [650, 80], [790, 120], [820, 260],
+                 [730, 330], [800, 440], [690, 500], [520, 470], [380, 500], [240, 490]]
+
+-- smooth the corner points into a curve (Catmull-Rom), one sample every few pixels
+create function build_path(pts)
+    create path = []
+    create n = len(pts)
+    create i = 0
+    while i < n do
+        create p0, p1, p2, p3 = pts[(i - 1 + n) % n], pts[i], pts[(i + 1) % n], pts[(i + 2) % n]
+        create dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+        create steps = math.max(4, math.floor(math.sqrt(dx * dx + dy * dy) / 6))
+        create k = 0
+        while k < steps do
+            create t = k / steps
+            create t2, t3 = t * t, t * t * t
+            create x = 0.5 * (2 * p1[0] + (p2[0] - p0[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+                       + (3 * p1[0] - p0[0] - 3 * p2[0] + p3[0]) * t3)
+            create y = 0.5 * (2 * p1[1] + (p2[1] - p0[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+                       + (3 * p1[1] - p0[1] - 3 * p2[1] + p3[1]) * t3)
+            path.append([x, y])
+            k += 1
+        end
+        i += 1
+    end
+    return path
+end
+
+create PATH = build_path(POINTS)
+create NPATH = len(PATH)
+
+-- grid of 3x3 pixel cells: -1 = off the road, otherwise the nearest PATH index
+create CELL = 3
+create GW, GH = math.floor(WW / CELL) + 1, math.floor(WH / CELL) + 1
+create GRID = []
+create GDIST = []
+create gi = 0
+while gi < GW * GH do GRID.append(-1) GDIST.append(1e9) gi += 1 end
+create function stamp()
+    create r = math.floor(HALF_W / CELL) + 1
+    create p = 0
+    while p < NPATH do
+        create x, y = PATH[p][0], PATH[p][1]
+        create cx0, cy0 = math.floor(x / CELL), math.floor(y / CELL)
+        create gy = cy0 - r
+        while gy <= cy0 + r do
+            if gy >= 0 and gy < GH then
+                create gx = cx0 - r
+                while gx <= cx0 + r do
+                    if gx >= 0 and gx < GW then
+                        create ddx, ddy = gx * CELL + CELL / 2 - x, gy * CELL + CELL / 2 - y
+                        create d2 = ddx * ddx + ddy * ddy
+                        create at = gy * GW + gx
+                        if d2 <= HALF_W * HALF_W and d2 < GDIST[at] then
+                            GDIST[at] = d2
+                            GRID[at] = p
+                        end
+                    end
+                    gx += 1
+                end
+            end
+            gy += 1
+        end
+        p += 1
+    end
+end
+stamp()
+
+create function cell(x, y)
+    if x < 0 or y < 0 or x >= WW or y >= WH then return -1 end
+    return GRID[math.floor(y / CELL) * GW + math.floor(x / CELL)]
+end
+
+create function wall(x, y) return cell(x, y) < 0 end
+
+create function ray(x, y, a)
+    create dx, dy = math.cos(a), math.sin(a)
+    create d = 5
+    while d < RANGE do
+        if wall(x + dx * d, y + dy * d) then return d / RANGE end
+        d += 5
+    end
+    return 1
+end
+
+-- ------------------------------------------------------------------ brain (tiny neural net)
+create function gauss()
+    create u1 = math.random()
+    if u1 < 1e-9 then u1 = 1e-9 end
+    return math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * math.random())
+end
+
+create function new_brain()
+    create b = []
+    create l = 0
+    while l < len(SIZES) - 1 do
+        create n = (SIZES[l] + 1) * SIZES[l + 1]       -- weights + bias
+        create w = []
+        create i = 0
+        while i < n do w.append(gauss() * 0.8) i += 1 end
+        b.append(w)
+        l += 1
+    end
+    return b
+end
+
+create function copy_brain(src)
+    create b = []
+    repeat w in src do
+        create c = []
+        repeat v in w do c.append(v) end
+        b.append(c)
+    end
+    return b
+end
+
+create function mutate(b, amount)
+    repeat w in b do
+        create i = 0
+        while i < len(w) do
+            if math.random() < 0.2 then w[i] += gauss() * amount end
+            if math.random() < 0.01 then w[i] = gauss() * 0.8 end     -- rare big jump
+            i += 1
+        end
+    end
+    return b
+end
+
+create function think(b, inputs)
+    create a = inputs
+    create l = 0
+    while l < len(SIZES) - 1 do
+        create nin, nout = SIZES[l], SIZES[l + 1]
+        create w = b[l]
+        create out = []
+        create o = 0
+        while o < nout do
+            create base = o * (nin + 1)
+            create s = w[base + nin]                       -- bias
+            create i = 0
+            while i < nin do s += w[base + i] * a[i] i += 1 end
+            out.append(math.tanh(s))
+            o += 1
+        end
+        a = out
+        l += 1
+    end
+    return a
+end
+
+create function save_brain(b, path)
+    create f = io.open(path, "w")
+    if not f then return false end
+    repeat w in b do
+        create parts = []
+        repeat v in w do parts.append(string.format("%.6g", v)) end
+        f:write(table.concat(parts, " ") +# "\n")
+    end
+    f:close()
+    return true
+end
+
+create function load_brain(path)
+    create f = io.open(path, "r")
+    if not f then return nil end
+    create b = []
+    create line = f:read("l")
+    while line != nil do
+        create w = []
+        create it = string.gmatch(line, "%S+")
+        create tok = it()
+        while tok != nil do w.append(tonumber(tok)) tok = it() end
+        b.append(w)
+        line = f:read("l")
+    end
+    f:close()
+    -- check the shape still matches SIZES
+    if len(b) != len(SIZES) - 1 then return nil end
+    create l = 0
+    while l < len(b) do
+        if len(b[l]) != (SIZES[l] + 1) * SIZES[l + 1] then return nil end
+        l += 1
+    end
+    return b
+end
+
+-- ------------------------------------------------------------------ cars
+create START_X, START_Y = PATH[0][0], PATH[0][1]
+create START_ANGLE = math.atan2(PATH[3][1] - PATH[0][1], PATH[3][0] - PATH[0][0])
+
+create function new_car(brain, kind)
+    return { "brain": brain, "kind": kind, "x": START_X, "y": START_Y, "angle": START_ANGLE, "speed": 2,
+             "alive": true, "finished": false, "progress": 0, "last": 0,
+             "best_progress": 0, "stuck": 0, "frames": 0, "fitness": 0 }
+end
+
+create function update_car(c, frame)
+    -- look
+    create inputs = []
+    create i = 0
+    while i < RAYS do
+        inputs.append(ray(c.x, c.y, c.angle - SPREAD / 2 + SPREAD * i / (RAYS - 1)))
+        i += 1
+    end
+    inputs.append(c.speed / MAX_SPEED)
+    -- decide: steer -1..1, gas -1..1
+    create act = think(c.brain, inputs)
+    c.angle += act[0] * TURN
+    c.speed += act[1] * ACCEL
+    if c.speed < 1 then c.speed = 1 end
+    if c.speed > MAX_SPEED then c.speed = MAX_SPEED end
+    -- move
+    c.x += math.cos(c.angle) * c.speed
+    c.y += math.sin(c.angle) * c.speed
+    c.frames = frame
+    if wall(c.x, c.y) then c.alive = false return end
+    -- progress = how many road samples we moved forward (wraps around at the start line)
+    create here = cell(c.x, c.y)
+    create d = here - c.last
+    if d > NPATH / 2 then d -= NPATH end
+    if d < -NPATH / 2 then d += NPATH end
+    c.last = here
+    c.progress += d
+    -- no new ground for 2 seconds (or driving backwards): out
+    if c.progress > c.best_progress + 0.001 then
+        c.best_progress = c.progress
+        c.stuck = 0
+    else
+        c.stuck += 1
+        if c.stuck > 90 then c.alive = false return end
+    end
+    if c.progress >= NPATH then                -- one full lap = the finish line
+        c.finished = true
+        c.alive = false
+    end
+end
+
+-- farther is better; finishing beats everything, and finishing sooner is better still
+create function fitness(c)
+    if c.finished then return 2 + (MAX_FRAMES - c.frames) / MAX_FRAMES end
+    create p = c.best_progress / NPATH
+    if p < 0 then p = 0 end
+    return p
+end
+
+-- ------------------------------------------------------------------ evolution
+create function pick_parent(sorted)
+    -- the better a car did, the more likely it becomes a parent (top half only)
+    create half = math.max(2, math.floor(len(sorted) / 2))
+    create r = math.random()
+    return sorted[math.floor(r * r * half)]
+end
+
+create function next_generation(cars)
+    create sorted = []
+    repeat c in cars do sorted.append(c) end
+    table.sort(sorted, function(a, b) return a.fitness > b.fitness end)
+    create nextg = []
+    create i = 0
+    while i < ELITE and i < len(sorted) do               -- the champions, unchanged
+        nextg.append(new_car(copy_brain(sorted[i].brain), i == 0 and "best" or "elite"))
+        i += 1
+    end
+    i = 0
+    while i < NEW_CARS do                                -- some fresh ideas
+        nextg.append(new_car(new_brain(), "new"))
+        i += 1
+    end
+    while len(nextg) < POP do                            -- children of the good ones
+        create p = pick_parent(sorted)
+        nextg.append(new_car(mutate(copy_brain(p.brain), MUTATE), "child"))
+    end
+    return nextg, sorted[0]
+end
+
+-- ------------------------------------------------------------------ drawing
+create COLORS = { "best": "gold", "elite": "orange", "child": "cyan", "new": "magenta" }
+
+create function draw_car(c, highlight)
+    create col = COLORS[c.kind] or "white"
+    if not c.alive and not c.finished then col = "#3a3a3a" end
+    create co, si = math.cos(c.angle), math.sin(c.angle)
+    create s = highlight and 1.4 or 1
+    window.triangle(c.x + co * 12 * s, c.y + si * 12 * s,
+                    c.x - co * 8 * s - si * 7 * s, c.y - si * 8 * s + co * 7 * s,
+                    c.x - co * 8 * s + si * 7 * s, c.y - si * 8 * s - co * 7 * s, col)
+end
+
+create function draw(cars, gen, frame, alive, best_fit, best_time, fast)
+    window.clear("#1b5e20")
+    create p = 0
+    while p < NPATH do
+        window.circle(px(PATH[p][0]), px(PATH[p][1]), HALF_W, "#555b66")
+        p += 2
+    end
+    -- start / finish line across the road
+    create nx, ny = -math.sin(START_ANGLE), math.cos(START_ANGLE)
+    window.line(px(START_X + nx * HALF_W), px(START_Y + ny * HALF_W),
+                px(START_X - nx * HALF_W), px(START_Y - ny * HALF_W), "white")
+    -- dead cars first, so live ones are on top
+    repeat c in cars do if not c.alive then draw_car(c, false) end end
+    create lead = nil
+    repeat c in cars do
+        if c.alive then
+            draw_car(c, false)
+            if lead == nil or c.progress > lead.progress then lead = c end
+        end
+    end
+    if lead then
+        -- show what the leader sees
+        create i = 0
+        while i < RAYS do
+            create a = lead.angle - SPREAD / 2 + SPREAD * i / (RAYS - 1)
+            create d = ray(lead.x, lead.y, a) * RANGE
+            window.line(px(lead.x), px(lead.y), px(lead.x + math.cos(a) * d), px(lead.y + math.sin(a) * d), "yellow")
+            i += 1
+        end
+        draw_car(lead, true)
+    end
+    window.text(string.format("generation %d   frame %d   alive %d/%d   best score %.2f",
+                gen, frame, alive, len(cars), best_fit), 12, 10, "white", 18)
+    create bt = best_time and string.format("best lap %.1f s", best_time / 60) or "no car finished yet"
+    window.text(bt +# (fast and "   [FAST]" or "") +# "   F fast  S save  ESC quit", 12, 34, "silver", 15)
+    window.text("gold = best  orange = elite  cyan = child  magenta = new", 12, WH - 26, "silver", 14)
+    window.update()
+end
+
+-- ------------------------------------------------------------------ main loop
+window.start("LUC evolution race", WW, WH)
+
+create cars = []
+create seed = load_brain(SAVE_FILE)
+if seed then
+    print("loaded " +# SAVE_FILE)
+    cars.append(new_car(seed, "best"))
+    while len(cars) < POP do cars.append(new_car(mutate(copy_brain(seed), MUTATE), "child")) end
+else
+    while len(cars) < POP do cars.append(new_car(new_brain(), "new")) end
+end
+
+create gen = 1
+create best_fit = 0
+create best_time = nil
+create best_brain = nil
+create fast = false
+create quit = false
+
+while not quit do
+    create frame = 0
+    create alive = POP
+    while alive > 0 and frame < MAX_FRAMES do
+        frame += 1
+        alive = 0
+        repeat c in cars do
+            if c.alive then
+                update_car(c, frame)
+                if c.alive then alive += 1 end
+            end
+        end
+        if not window.running() then quit = true break end
+        if window.key_pressed("escape") then quit = true break end
+        if window.key_pressed("f") then fast = not fast end
+        if window.key_pressed("s") and best_brain then
+            save_brain(best_brain, SAVE_FILE) print("saved " +# SAVE_FILE)
+        end
+        if not fast or frame % 10 == 0 then draw(cars, gen, frame, alive, best_fit, best_time, fast) end
+    end
+    if quit then break end
+
+    -- score this generation
+    create finished = 0
+    repeat c in cars do
+        c.fitness = fitness(c)
+        if c.finished then
+            finished += 1
+            if best_time == nil or c.frames < best_time then best_time = c.frames end
+        end
+    end
+    create champion = nil
+    cars, champion = next_generation(cars)
+    if champion.fitness > best_fit then best_fit = champion.fitness end
+    best_brain = copy_brain(champion.brain)
+    print(string.format("generation %3d | best score %.3f | finished %2d/%d | best lap %s",
+          gen, champion.fitness, finished, POP, best_time and string.format("%.1fs", best_time / 60) or "-"))
+    gen += 1
+end
+
+if best_brain then save_brain(best_brain, SAVE_FILE) print("saved " +# SAVE_FILE) end
+window.close()

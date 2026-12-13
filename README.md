@@ -27,7 +27,7 @@ LUC is a small scripting language written in C99. It runs on a register-based VM
 create name = "world"                -- 'create' declares a local variable
 
 create function greet(who)
-    return "hello " + who            -- '+' joins strings
+    return "hello " +# who           -- '+#' joins strings
 end
 print(greet(name))                   -- hello world
 
@@ -49,10 +49,85 @@ print(cfg.width, cfg:keys())
 | `for` / `while ... until` | `repeat ... do ... end` and `while ... do ... end` |
 | `#x` | `len(x)` |
 | `~=` | `!=` |
+| `"a" .. "b"` | `"a" +# "b"` (`..` gives an error) |
 | `pairs` / `ipairs` | `repeat k, v in t do` |
 | lists start at 1 | lists start at 0 (dicts keep 1-based integer keys) |
 
 Using Lua-only syntax gives an error that tells you the LUC replacement. Add `!strict` on line 1 of a file to require declared variables.
+
+### Presets
+
+A preset is a named block of `key: value` lines for settings you hand to a library. No code runs inside, so text needs no quotes; numbers and `true`/`false` convert by themselves.
+
+```luc
+create preset page1()
+    title: Shop 1/2
+    description: Page 1
+    color: 0x00ff00
+end
+
+create e = bot.embed:create(preset.page1())     -- or page1(): a fresh table each call
+create e2 = bot.embed:create(page1({ "title": "Shop 2/2" }))   -- change one value in the copy
+
+page1.add("Sword", "50")      -- add a line (or change it if the key exists)
+page1.remove("Sword")         -- remove by key; remove("Sword", "50") only if the value matches
+page1.remove(1)               -- remove line 1
+page1.get("title")  page1.keys()  page1.count()
+```
+
+Use `"quotes"` to keep commas or colons exactly (`note: "a, b: c"`); one trailing comma is ignored.
+
+### connect: use it before it is written
+
+`connect` lets you use a preset or a function that sits further down the file, so the setup can live at the bottom:
+
+```luc
+create p1 = bot.embed:create(connect(preset.page1()))
+print(connect(function.add(2, 3)))          -- 5
+
+create function add(a, b)
+    return a + b
+end
+
+create preset page1()
+    title: Shop 1/2
+    color: 0x00ff00
+end
+```
+
+Presets always run first in their block. A line with `connect(function.f())` waits: it runs right after the `create function f` line, so everything written in between is ready. (A `create x = connect(...)` line waits too, so use `x` below the function.) Inside a function body the call runs when that function runs; if `f` does not exist yet you get a clear error instead of `nil`.
+
+### create.function: a function written in place
+
+`create.function( ... )` makes a function right where you need it, for example as an argument. Its inputs, if any, are in `...`:
+
+```luc
+create hi = create.function( print("hi " +# ...) )
+hi("bo")                                    -- hi bo
+
+bot.allowed("general", "chat", create.function(
+    if bot.msg.is("hi") then bot.msg.send("hello") end
+))
+```
+
+### Error reports
+
+When something goes wrong LUC shows where and why, with the code, and how to fix it:
+
+```text
+error[call]: attempt to call a nil value (global 'gret')
+ --> game.luc:6:1
+   |
+ 5 | create name = "bo"
+ 6 | gret(name)
+   | ^^^^ `gret` is nil here, so it cannot be called
+   |
+   = help: did you mean `greet`?
+```
+
+Syntax errors point at the exact token (and at the block that is never closed); runtime
+errors name the variable, field or method involved, suggest close names, and show the call
+stack. `pcall` still gets the plain one-line message. Set `NO_COLOR=1` to turn colors off.
 
 ## Install
 
@@ -97,7 +172,8 @@ Flags: `-y`, `-c <list>`, `-d <dir>`, `--no-path`, `--no-env`, `--force`, `--qui
 |---|---|
 | `luc script.luc [args]` | run a script (args available as `...`) |
 | `luc -e "print(1 + 2)"` | run a snippet |
-| `luc` | open the interactive help desk (type a keyword such as `repeat` or `net`) |
+| `luc` | open the prompt: type LUC code and it runs (`1 + 2` shows `3`); `help` opens the help desk |
+| `luc help [topic]` | explain a topic without the prompt: `luc help list`, `luc help "join strings"`, `luc help for` |
 | `luc --libs` | list core, installed and user libraries |
 | `luc install -p [name]` / `luc remove <name>` | add (from GitHub) or remove an optional library |
 | `luc lcode [path]` | open the LCode editor |
@@ -148,8 +224,8 @@ Discord bot:
 
 ```luc
 import discord("bot")
-bot:run(bot.token("TOKEN_HERE"))
-while bot.run do
+bot:run("TOKEN_HERE")      -- or bot:run() to read DISCORD_TOKEN
+while bot.on do
     if bot.prefix("!") == "ping" then bot.msg:send("pong!") end
 end
 ```
@@ -170,7 +246,7 @@ More in `demos/` (libs, net, window, ai, discord).
 | `luc build` | yes | no |
 | HTTPS / WSS | yes | no (plain HTTP and TCP only) |
 | `window` (SDL2) | yes | no |
-| LCode editor | full | basic terminal editing |
+| LCode editor | full | full (same editor; mouse needs an xterm-compatible terminal) |
 | GPU training (`lucTL`, CUDA via `lucffi`) | no | yes (`bash cuda/build_kaggle.sh`) |
 
 ## Speed

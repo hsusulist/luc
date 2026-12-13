@@ -1,7 +1,7 @@
 !luic1
 lib ai
-parts 29
-==== ai.luc 10676
+parts 31
+==== ai.luc 10840
 -- 1-based access helper
 create function __at(L, i)
     if type(L) == "list" then
@@ -40,7 +40,9 @@ create modules = { 1:
     { 1: "GPU", 2:  "gpu" }, 19: 
     { 1: "BLAS", 2:  "blas" }, 20: 
     { 1: "LucTL", 2:  "luctl_adapter" }, 21: 
-    { 1: "GPUTransformer", 2:  "gpu_transformer" } -- GPU model
+    { 1: "GPUTransformer", 2:  "gpu_transformer" }, 22:  -- GPU model
+    { 1: "MultiGPU", 2:  "multigpu" }, 23:  -- several GPUs: LMTrain{ gpus = 2 }
+    { 1: "RL", 2:  "rl" } -- reinforcement learning: ai.rl.env / ai.rl.agent
  }
 
 do
@@ -57,7 +59,7 @@ do
     else
         -- Optional modules fail silently
         -- Disabled warning for missing/broken file
-        -- print("[LanternL] Warning: Failed to load module '" .. file_name .. "'")
+        -- print("[LanternL] Warning: Failed to load module '" +# file_name +# "'")
     end
 end
 end
@@ -112,16 +114,16 @@ function ai.use(dev)
     dev = string.lower(tostring(dev or "cpu"))
     if dev == "cuda" then dev = "gpu" end
     if dev != "cpu" and dev != "gpu" then
-        error("ai.use: expected \"cpu\" or \"gpu\", got \"" .. dev .. "\"", 2)
+        error("ai.use: expected \"cpu\" or \"gpu\", got \"" +# dev +# "\"", 2)
     end
     if dev == "gpu" then
         create A = ai.LucTL
         if not A or not A.available then
             error("ai.use(\"gpu\"): no GPU backend. Build it first with: bash cuda/build_kaggle.sh"
-                .. ((A and A.error) and ("\n  reason: " .. tostring(A.error)) or ""), 2)
+                +# ((A and A.error) and ("\n  reason: " +# tostring(A.error)) or ""), 2)
         end
         create ok, hw = pcall(A.lucTL.hardware)
-        print("[ai] using GPU" .. ((ok and hw and hw.name) and (": " .. hw.name) or ""))
+        print("[ai] using GPU" +# ((ok and hw and hw.name) and (": " +# hw.name) or ""))
     else
         print("[ai] using CPU")
     end
@@ -159,7 +161,7 @@ function ai.benchmark()
     
     -- 512x512 matrices (~2MB each, f64)
     create size = 512 
-    print("Generating " .. size .. "x" .. size .. " matrices...")
+    print("Generating " +# size +# "x" +# size +# " matrices...")
     create A = matrix.random(size, size)
     create B = matrix.random(size, size)
     
@@ -330,7 +332,7 @@ return ai
 -- GPU-resident benchmark: full forward + backward + AdamW step, GEMM baseline, CPU wall time.
 -- Usage: luc bench_gpu_transformer.luc [dim layers heads ffn batch seq vocab]
 
-package.path = package.path .. ";./ai/core/?.lua;./ai/nn/?.lua;./ai/gpu/?.lua;./?.lua"
+package.path = package.path +# ";./ai/core/?.lua;./ai/nn/?.lua;./ai/gpu/?.lua;./?.lua"
 
 create lmlog = require("lmlog")
 create now   = lmlog.now
@@ -358,7 +360,7 @@ create ITERS  = tonumber(A[8]) or 30
 create WARM   = 5
 
 create adapter = require("luctl_adapter")
-assert(adapter.available, "lucTL not available: " .. tostring(adapter.error))
+assert(adapter.available, "lucTL not available: " +# tostring(adapter.error))
 create hw = adapter.hardware()
 
 print("=====================================================================")
@@ -521,7 +523,7 @@ end
     print(sf("[3] with CUDA graph replay             : %8.2f ms/step -> %8.1f GFLOP/s  (%.2fx)",
           g_ms, flops_step / (g_ms * 1e-3) / 1e9, wall_ms / g_ms))
 else
-    print("[3] CUDA graph capture unavailable: " .. tostring(err))
+    print("[3] CUDA graph capture unavailable: " +# tostring(err))
 end
 
 -- ---------------------------------------------------------------------
@@ -535,7 +537,7 @@ if not small then
 else
     create okc, LMTrain = pcall(require, "lmtrain")
     if not okc then
-        print("[4] CPU baseline unavailable: " .. tostring(LMTrain))
+        print("[4] CPU baseline unavailable: " +# tostring(LMTrain))
     else
         create Tensor = require("tensor2")
         create Transformer = require("transformer")
@@ -671,7 +673,7 @@ create function format_bytes(bytes)
     elseif bytes >= 1024 then
         return string.format("%.2f KB", bytes / 1024)
     else
-        return bytes .. " Bytes"
+        return bytes +# " Bytes"
     end
 end
 
@@ -680,7 +682,7 @@ create function print_progress(current, total)
     create percent = total > 0 and (current / total) or 0
     if percent > 1 then percent = 1 end
     create filled = math.floor(percent * bar_len)
-    create bar = string.rep("=", filled) .. string.rep(" ", bar_len - filled)
+    create bar = string.rep("=", filled) +# string.rep(" ", bar_len - filled)
     create cur_str = format_bytes(current)
     create tot_str = format_bytes(total)
     io.write(string.format("\r[ai.Data] Downloading [%s] %d%% (%s / %s)",
@@ -691,8 +693,8 @@ end
 -- Unique tag so concurrent downloads never clash
 -- Leftovers cannot clobber staging files
 -- Mirrors lmio.luc temp names
-create TMP_TAG = tostring(os.time()) .. "-" .. tostring(math.random(0, 999999))
-    .. "-" .. tostring(math.floor((os.clock() % 1) * 1000000))
+create TMP_TAG = tostring(os.time()) +# "-" +# tostring(math.random(0, 999999))
+    +# "-" +# tostring(math.floor((os.clock() % 1) * 1000000))
 
 create function sleep_ms(ms)
     -- Best-effort backoff via spin wait
@@ -724,10 +726,10 @@ create function download_with_progress(url, local_file, max_bytes)
     -- Old code left truncated cache on interrupt
     -- Truncated file looked like valid cache
     -- New path avoids that
-    create part_file = local_file .. ".part-" .. TMP_TAG
+    create part_file = local_file +# ".part-" +# TMP_TAG
     create f_out, open_err = io.open(part_file, "wb")
     if not f_out then
-        print("[ai.Data] ERROR: cannot write " .. part_file .. ": " .. tostring(open_err))
+        print("[ai.Data] ERROR: cannot write " +# part_file +# ": " +# tostring(open_err))
         return false
     end
 
@@ -750,7 +752,7 @@ create function download_with_progress(url, local_file, max_bytes)
 
             create err
             data, err = fetch_range(url, current_bytes, end_byte,
-                part_file .. ".chunk-" .. TMP_TAG)
+                part_file +# ".chunk-" +# TMP_TAG)
             if data then break end
             fail_msg = err
             print(string.format("[ai.Data] chunk at byte %d failed (%s); retry %d/%d",
@@ -767,7 +769,7 @@ end
         if max_bytes then
             print_progress(current_bytes, max_bytes)
         else
-            io.write("\r[ai.Data] Downloaded " .. format_bytes(current_bytes) .. "...")
+            io.write("\r[ai.Data] Downloaded " +# format_bytes(current_bytes) +# "...")
             io.flush()
         end
 
@@ -777,7 +779,7 @@ end
 
     if current_bytes == 0 then
         os.remove(part_file)
-        print("[ai.Data] ERROR: download failed (" .. tostring(fail_msg) ..
+        print("[ai.Data] ERROR: download failed (" +# tostring(fail_msg) +#
             "). Check your connection and that 'curl' is installed.")
         return false
     end
@@ -790,7 +792,7 @@ end
     end
     if not moved then
         os.remove(part_file)
-        print("[ai.Data] ERROR: could not finalize " .. local_file)
+        print("[ai.Data] ERROR: could not finalize " +# local_file)
         return false
     end
 
@@ -825,7 +827,7 @@ create function pull_from_hf(repo_id, limit, filename)
     if filename then
         files_to_download = { 1:  filename  }
     else
-        print("[ai.Data] Scanning HuggingFace repo '" .. repo_id .. "' for data files...")
+        print("[ai.Data] Scanning HuggingFace repo '" +# repo_id +# "' for data files...")
         files_to_download = get_hf_file_list(repo_id)
         if len(files_to_download) == 0 then
             print("[ai.Data] ERROR: No .txt, .csv, .jsonl, or .parquet files found in this repo!")
@@ -858,15 +860,15 @@ create function pull_from_hf(repo_id, limit, filename)
         create hf_path = __at(__L, __i + 1)
 
         if max_bytes and total_bytes_downloaded >= max_bytes then
-            print("[ai.Data] Reached size limit (" .. limit .. "). Stopping download.")
+            print("[ai.Data] Reached size limit (" +# limit +# "). Stopping download.")
             break
         end
 
-        create local_file = repo_id:gsub("/", "_") .. "_" .. hf_path:gsub("/", "_")
+        create local_file = repo_id:gsub("/", "_") +# "_" +# hf_path:gsub("/", "_")
 
         if not file_exists(local_file) then
             create url = string.format("https://huggingface.co/datasets/%s/resolve/main/%s", repo_id, hf_path)
-            print("\n[ai.Data] File: " .. hf_path)
+            print("\n[ai.Data] File: " +# hf_path)
             create remaining_bytes = max_bytes and (max_bytes - total_bytes_downloaded) or nil
             create success = download_with_progress(url, local_file, remaining_bytes)
             if success and file_exists(local_file) then
@@ -874,7 +876,7 @@ create function pull_from_hf(repo_id, limit, filename)
                 create first_line = f:read("*l") or ""
                 f:close()
                 if first_line:find("Entry not found") or first_line:find("<!DOCTYPE html>") then
-                    print("[ai.Data] WARNING: Failed to download " .. hf_path .. " (404 Not Found)")
+                    print("[ai.Data] WARNING: Failed to download " +# hf_path +# " (404 Not Found)")
                     os.remove(local_file)
                 else
                     create size = io.open(local_file, "r"):seek("end")
@@ -888,7 +890,7 @@ create function pull_from_hf(repo_id, limit, filename)
             io.close(io.open(local_file, "r"))
             total_bytes_downloaded = total_bytes_downloaded + size
             table.insert(downloaded_files, local_file)
-            print("[ai.Data] Skipping " .. hf_path .. " (already downloaded)")
+            print("[ai.Data] Skipping " +# hf_path +# " (already downloaded)")
         end
     end
 end
@@ -926,7 +928,7 @@ create function extract_text_from_binary(file)
                 create word = table.concat(current_word)
                 if len(word) > 2 then
                     if lines[len(lines)] then
-                        lines[len(lines)] = lines[len(lines)] .. " " .. word
+                        lines[len(lines)] = lines[len(lines)] +# " " +# word
                     else
                         table.insert(lines, word)
                     end
@@ -1023,7 +1025,7 @@ end
                 end
 end
             else
-                error("[ai.Data] Failed to load dataset: " .. src, 2)
+                error("[ai.Data] Failed to load dataset: " +# src, 2)
             end
         else
             table.insert(self.files, src)
@@ -1071,7 +1073,7 @@ create function read_all_lines(self)
         create file = __at(__L, __i + 1)
 
         if file:match("%.parquet") then
-            print("[ai.Data] Parsing Parquet binary: " .. file .. " ...")
+            print("[ai.Data] Parsing Parquet binary: " +# file +# " ...")
             do
     create __L = (extract_text_from_binary(file))
     repeat 1, len(__L) as __i do
@@ -1100,7 +1102,7 @@ end
     end
 end
     if len(missing) > 0 then
-        error("[ai.Data] cannot open: " .. table.concat(missing, ", "), 3)
+        error("[ai.Data] cannot open: " +# table.concat(missing, ", "), 3)
     end
     self._lines = lines
     return lines
@@ -1183,7 +1185,7 @@ create function read_all_lines(files)
         create file = __at(__L, __i + 1)
 
         if file:match("%.parquet") then
-            print("[ai.Data] Parsing Parquet binary: " .. file .. " ...")
+            print("[ai.Data] Parsing Parquet binary: " +# file +# " ...")
             create extracted = extract_text_from_binary(file)
             do
     create __L = (extracted)
@@ -1504,7 +1506,7 @@ function Module.subclass(name)
     -- Constructor dispatch on class
     getmetatable(C).__call = function(cls, ...)
         if type(cls.new) == "function" then return cls.new(...) end
-        error("forge: class '" .. C.classname .. "' has no .new constructor", 2)
+        error("forge: class '" +# C.classname +# "' has no .new constructor", 2)
     end
     return C
 end
@@ -1553,7 +1555,7 @@ end
  d[k] = (math.random() * 2 - 1) * arg end
 end
     else
-        error("forge: unknown init kind '" .. tostring(kind) .. "'", 3)
+        error("forge: unknown init kind '" +# tostring(kind) +# "'", 3)
     end
     return Tensor.param(m)
 end
@@ -1607,7 +1609,7 @@ end
 function Embedding:forward(ids)
     ids = matrix.to_table(ids)   -- [1, 2, 3] works as well as { 1: 1, 2: 2, 3: 3 }
     if type(ids) != "table" then
-        error("Embedding:forward expects a list or table of token ids, got " .. type(ids), 2)
+        error("Embedding:forward expects a list or table of token ids, got " +# type(ids), 2)
     end
     return Tensor.embed(self.weight, ids)
 end
@@ -1779,13 +1781,13 @@ create function target_data(t, rows, cols, who)
         end
         return t
     end
-    error(who .. ": target must be a Tensor or a flat Lua table", 3)
+    error(who +# ": target must be a Tensor or a flat Lua table", 3)
 end
 
 create function register_elementwise_loss(opname, elem_grad, total_fn)
     create fwd = function(pred, target, opts)
         if not Tensor.is(pred) then
-            error(opname .. ": prediction must be a Tensor", 2)
+            error(opname +# ": prediction must be a Tensor", 2)
         end
         create rows, cols = pred.data.rows, pred.data.cols
         create td = target_data(target, rows, cols, opname)
@@ -2054,11 +2056,11 @@ create lucTL, C, F32
 create function bind()
     if lucTL then return end
     if not adapter.available then
-        error("gpu_transformer: lucTL is not available (" ..
-              tostring(adapter.error) .. ").\n" ..
-              "  Build the CUDA backend first:\n" ..
-              "    nvcc -O3 -std=c++14 --shared -Xcompiler -fPIC \\\n" ..
-              "         -gencode arch=compute_86,code=sm_86 --use_fast_math \\\n" ..
+        error("gpu_transformer: lucTL is not available (" +#
+              tostring(adapter.error) +# ").\n" +#
+              "  Build the CUDA backend first:\n" +#
+              "    nvcc -O3 -std=c++14 --shared -Xcompiler -fPIC \\\n" +#
+              "         -gencode arch=compute_86,code=sm_86 --use_fast_math \\\n" +#
               "         lucTL_train.cu -lcublas -o lucTL.so", 3)
     end
     lucTL = adapter.lucTL
@@ -2161,13 +2163,13 @@ function GT.new(cfg)
     elseif pos == "none" or pos == "off" then
         self.use_rope = false
     else
-        error(sformat("gpu_transformer: pos = '%s' is not supported by the GPU backend.\n" ..
+        error(sformat("gpu_transformer: pos = '%s' is not supported by the GPU backend.\n" +#
               "  Use pos = 'rope' or pos = 'none', or switch to backend = 'cpu'.", pos), 2)
     end
 
     if cfg.dropout and cfg.dropout > 0 then
-        error(sformat("gpu_transformer: dropout = %g is not supported by the GPU backend " ..
-              "(no device RNG kernel exists yet).\n" ..
+        error(sformat("gpu_transformer: dropout = %g is not supported by the GPU backend " +#
+              "(no device RNG kernel exists yet).\n" +#
               "  Set dropout = 0, or use backend = 'cpu' if you need it.",
               cfg.dropout), 2)
     end
@@ -2684,7 +2686,7 @@ function Model:_upload(windows, nwin)
 
                 create a, y = inp[t + 1], tgt[t + 1]
                 if a < 1 or a > V or y < 1 or y > V then
-                    error(sformat("gpu_transformer: token out of range at window %d, pos %d " ..
+                    error(sformat("gpu_transformer: token out of range at window %d, pos %d " +#
                           "(input %s, target %s, vocab %d)",
                           b + 1, t + 1, tostring(a), tostring(y), V), 3)
                 end
@@ -2846,8 +2848,8 @@ end            -- unused; loss is discarded
     create proxy = setmetatable({}, { "__index":  function(_, i)
         create j = i - base
         if j < 1 or j > V then
-            error("gpu_transformer: forward() materializes only the final " ..
-                  "row of the logits (index " .. tostring(i) .. " is outside it)", 2)
+            error("gpu_transformer: forward() materializes only the final " +#
+                  "row of the logits (index " +# tostring(i) +# " is outside it)", 2)
         end
         return buf[j - 1]
     end  })
@@ -2933,7 +2935,7 @@ function Model:restore(snap)
     if self.freed then error("gpu_transformer: restore() on a freed model", 2) end
     if snap.owner != nil and snap.owner != self then
         error("gpu_transformer: restore() was handed a snapshot taken from a different "
-              .. "model instance (its device buffers may already be freed)", 2)
+              +# "model instance (its device buffers may already be freed)", 2)
     end
     do
     create __fa = (1)
@@ -3209,15 +3211,15 @@ end
 --- Concurrent runs cannot clash
 create TMP_SUFFIX
 do
-    create seed = tostring(os.time()) .. tostring(math.random(0, 999999))
+    create seed = tostring(os.time()) +# tostring(math.random(0, 999999))
     if HAVE_FFI then
         create ok = pcall(ffi.cdef, "int getpid(void);")
         if ok then
             create okp, pid = pcall(function() return ffi.C.getpid() end)
-            if okp then seed = tostring(tonumber(pid)) .. "-" .. seed end
+            if okp then seed = tostring(tonumber(pid)) +# "-" +# seed end
         end
     end
-    TMP_SUFFIX = ".tmp" .. seed
+    TMP_SUFFIX = ".tmp" +# seed
 end
 
 --- POSIX rename is atomic replace
@@ -3236,7 +3238,7 @@ end
 
 create function rotate(path, keep)
     if not keep or keep <= 1 then return end
-    os.remove(path .. "." .. (keep - 1))
+    os.remove(path +# "." +# (keep - 1))
     do
     create __fa = (keep - 2)
     create __fb = (1)
@@ -3245,10 +3247,10 @@ create function rotate(path, keep)
     repeat 1, __fn as __j do
         create i = __fa + __j * __fs
 
-        os.rename(path .. "." .. i, path .. "." .. (i + 1))
+        os.rename(path +# "." +# i, path +# "." +# (i + 1))
     end
 end
-    os.rename(path, path .. ".1")
+    os.rename(path, path +# ".1")
 end
 
 --- Atomic copy for latest plus best in one tick
@@ -3257,7 +3259,7 @@ end
 create function copy_file_atomic(src, dst)
     create fi, e1 = io.open(src, "rb")
     if not fi then return nil, tostring(e1) end
-    create tmp = dst .. TMP_SUFFIX
+    create tmp = dst +# TMP_SUFFIX
     create fo, e2 = io.open(tmp, "wb")
     if not fo then fi:close() return nil, tostring(e2) end
     while true do
@@ -3292,7 +3294,7 @@ create function parse_interval(v)
         if unit == "e" or unit == "ep" or unit == "epoch" or unit == "epochs" then
             return num, nil
         end
-        return nil, nil, "unknown unit '" .. unit .. "'"
+        return nil, nil, "unknown unit '" +# unit +# "'"
     end
     return nil, nil, "must be a number or a string like '5' / '10m'"
 end
@@ -3459,7 +3461,7 @@ end
  strs[j] = nil end
 end
                     create piece = table.concat(strs, ",")
-                    if not f:write(first and piece or ("," .. piece)) then
+                    if not f:write(first and piece or ("," +# piece)) then
                         return nil, "short write (disk full?)"
                     end
                     first = false
@@ -3494,7 +3496,7 @@ end
         end
         create prec = opts.precision or self.precision or default_precision(dtype)
 
-        create tmp = path .. TMP_SUFFIX
+        create tmp = path +# TMP_SUFFIX
         create f, err = io.open(tmp, "wb")
         if not f then return nil, sformat("cannot write %s: %s", tmp, tostring(err)) end
 
@@ -3537,7 +3539,7 @@ end
         end
         opts = opts or {}
         create ok, err = self:_write_checkpoint(path, opts)
-        if not ok then error("LMTrain:save: " .. tostring(err), 2) end
+        if not ok then error("LMTrain:save: " +# tostring(err), 2) end
         if self.verbose != false and opts.quiet != true then
             create fmt = opts.format or self.save_format
                         or (HAVE_FFI and "bin" or "text")
@@ -3559,9 +3561,9 @@ end
     create __fn = math.floor(((__fb) - (__fa)) / __fs) + 1
     repeat 1, __fn as __j do
         create i = __fa + __j * __fs
- cands[len(cands) + 1] = path .. "." .. i end
+ cands[len(cands) + 1] = path +# "." +# i end
 end
-        cands[len(cands) + 1] = path .. ".best"
+        cands[len(cands) + 1] = path +# ".best"
         do
     create __L = (cands)
     repeat 1, len(__L) as __i do
@@ -3585,13 +3587,13 @@ end
     function LMTrain:load(path)
         create f, err = io.open(path, "rb")
         if not f then
-            error("LMTrain:load: cannot open " .. tostring(path) .. ": " .. tostring(err), 2)
+            error("LMTrain:load: cannot open " +# tostring(path) +# ": " +# tostring(err), 2)
         end
 
         create line = strip_cr(f:read("*l"))
         if line == nil then
             f:close()
-            error("LMTrain:load: " .. path .. " is empty", 2)
+            error("LMTrain:load: " +# path +# " is empty", 2)
         end
 
         -- Tag match fix
@@ -3614,12 +3616,12 @@ end
             if version > FORMAT_VERSION then
                 f:close()
                 error(sformat("LMTrain:load: %s is format v%d, this build understands up to v%d "
-                    .. "-- upgrade lanternl", path, version, FORMAT_VERSION), 2)
+                    +# "-- upgrade lanternl", path, version, FORMAT_VERSION), 2)
             end
             header = strip_cr(f:read("*l"))
             if header == nil then
                 f:close()
-                error("LMTrain:load: " .. path .. " is truncated (no header line)", 2)
+                error("LMTrain:load: " +# path +# " is truncated (no header line)", 2)
             end
         end
 
@@ -3627,7 +3629,7 @@ end
             string.match(header, "vocab=(%d+) dim=(%d+) layers=(%d+) heads=(%d+) ffn=(%d+)")
         if not vocab then
             f:close()
-            error("LMTrain:load: unrecognised header in " .. path, 2)
+            error("LMTrain:load: unrecognised header in " +# path, 2)
         end
 
         self.vocab, self.dim, self.layers, self.heads, self.ffn =
@@ -3662,12 +3664,12 @@ end
         if fmt == "bin" then
             if not HAVE_FFI then
                 f:close()
-                error("LMTrain:load: " .. path .. " is a binary checkpoint and this "
-                    .. "interpreter has no ffi; re-save with format = 'text' on a LuaJIT box", 2)
+                error("LMTrain:load: " +# path +# " is a binary checkpoint and this "
+                    +# "interpreter has no ffi; re-save with format = 'text' on a LuaJIT box", 2)
             end
             if endian == "be" or not LITTLE then
                 f:close()
-                error("LMTrain:load: endianness mismatch reading " .. path, 2)
+                error("LMTrain:load: endianness mismatch reading " +# path, 2)
             end
         end
 
@@ -3685,7 +3687,7 @@ end
             if not adapted or len(self.params) != expected then
                 f:close()
                 error(sformat("LMTrain:load: checkpoint has %d parameter tensors but this model "
-                    .. "has %d (tie/arch mismatch?)", expected, len(self.params)), 2)
+                    +# "has %d (tie/arch mismatch?)", expected, len(self.params)), 2)
             end
         end
 
@@ -3717,7 +3719,7 @@ end
                 if not r or tonumber(r) != m.rows or tonumber(c) != m.cols then
                     f:close()
                     error(sformat("LMTrain:load: parameter %d is %sx%s in the file but %dx%d "
-                        .. "in the model", i, tostring(r), tostring(c), m.rows, m.cols), 2)
+                        +# "in the model", i, tostring(r), tostring(c), m.rows, m.cols), 2)
                 end
                 create es = esize(dtype)
                 create k = 1
@@ -3760,7 +3762,7 @@ end
                     if tonumber(r) != m.rows or tonumber(c) != m.cols then
                         f:close()
                         error(sformat("LMTrain:load: parameter %d is %sx%s in the file but "
-                            .. "%dx%d in the model", i, r, c, m.rows, m.cols), 2)
+                            +# "%dx%d in the model", i, r, c, m.rows, m.cols), 2)
                     end
                     body = rest
                 end
@@ -3834,7 +3836,7 @@ end
         create path = self.auto_save
         if path == nil or path == false then return end
         if path == true then
-            path = (self.name and tostring(self.name) or "lanternl") .. ".ckpt"
+            path = (self.name and tostring(self.name) or "lanternl") +# ".ckpt"
         end
         if type(path) != "string" or path == "" then
             error("LMTrain: 'auto_save' must be a file path, true, or false", 2)
@@ -3847,18 +3849,18 @@ end
         end
 
         create keep = self.keep_last or 1
-        create st = { "path":  path, "best_path":  (self.save_best != false) and (path .. ".best") or nil, "epochs":  ep, "seconds":  sec, "keep":  keep, "last_save":  (ok_lmlog and lmlog.now() or os.time()), "last_epoch":  0, "writes":  0, "fails":  0 }
+        create st = { "path":  path, "best_path":  (self.save_best != false) and (path +# ".best") or nil, "epochs":  ep, "seconds":  sec, "keep":  keep, "last_save":  (ok_lmlog and lmlog.now() or os.time()), "last_epoch":  0, "writes":  0, "fails":  0 }
 
         -- Fail fast on unwritable path
         -- Late failure would lose long run
         -- Probe uses per-process suffix
         -- Concurrent runs cannot clash
-        create probe = path .. TMP_SUFFIX .. ".probe"
+        create probe = path +# TMP_SUFFIX +# ".probe"
         create pf, perr2 = io.open(probe, "wb")
         if not pf then
             error(sformat("LMTrain: auto_save cannot write near '%s': %s\n"
-                .. "  (check the directory exists and is writable; on Colab, mount "
-                .. "Drive before starting the run)", path, tostring(perr2)), 2)
+                +# "  (check the directory exists and is writable; on Colab, mount "
+                +# "Drive before starting the run)", path, tostring(perr2)), 2)
         end
         pf:write("lanternl")
         create okc = pf:close()
@@ -3893,11 +3895,11 @@ end
             say(self, sformat(
                 "[LMTrain] auto_save -> %s (%s, %s, keep_last=%d, %s, ~%s/checkpoint%s)",
                 path, fmt, dtype, keep, when,
-                (ok_lmlog and lmlog.fmt_bytes(est) or (est .. "B")),
-                st.best_path and (", best -> " .. st.best_path) or ""))
+                (ok_lmlog and lmlog.fmt_bytes(est) or (est +# "B")),
+                st.best_path and (", best -> " +# st.best_path) or ""))
             if est * (keep + (st.best_path and 1 or 0)) > 4 * 1073741824 then
                 say(self, sformat("[LMTrain] note: keep_last=%d will occupy ~%s on disk; "
-                    .. "lower keep_last or set precision/save_format if space is tight",
+                    +# "lower keep_last or set precision/save_format if space is tight",
                     keep, ok_lmlog and lmlog.fmt_bytes(est * (keep + 1)) or "a lot"))
             end
         end
@@ -3930,9 +3932,9 @@ end
                 -- Protects last good checkpoint
                 want_latest = false
                 say(self, sformat("[LMTrain] auto_save: run diverged, NOT overwriting %s. "
-                    .. "Recover from %s", st.path,
-                    st.best_path and (st.best_path .. " or " .. st.path)
-                                  or ("the last rotation of " .. st.path)))
+                    +# "Recover from %s", st.path,
+                    st.best_path and (st.best_path +# " or " +# st.path)
+                                  or ("the last rotation of " +# st.path)))
             else
                 want_latest, reason = true, "final"
             end
@@ -3960,7 +3962,7 @@ end
                     -- Avoids rereading params
                     create okc, ec = copy_file_atomic(st.path, st.best_path)
                     if okc then st.best_epoch = self.epoch
-                    else say(self, "[LMTrain] auto_save: best copy failed: " .. tostring(ec)) end
+                    else say(self, "[LMTrain] auto_save: best copy failed: " +# tostring(ec)) end
                 end
             end
         else
@@ -3992,11 +3994,11 @@ end
         if not st then return end
         if self.save_error and st.fails > 0 then
             say(self, sformat("[LMTrain] WARNING: the last auto_save attempt failed (%s). "
-                .. "The most recent checkpoint on disk may be older than the model in "
-                .. "memory -- call train:save('somewhere') now.", tostring(self.save_error)))
+                +# "The most recent checkpoint on disk may be older than the model in "
+                +# "memory -- call train:save('somewhere') now.", tostring(self.save_error)))
         elseif self.verbose and st.writes > 0 then
             say(self, sformat("[LMTrain] auto_save wrote %d checkpoint(s); resume with "
-                .. "LMTrain{ ..., auto_save = %q, resume = true }", st.writes, st.path))
+                +# "LMTrain{ ..., auto_save = %q, resume = true }", st.writes, st.path))
         end
         self._as = nil
     end
@@ -4013,17 +4015,17 @@ end
         else
             create base = self.auto_save
             if base == true then
-                base = (self.name and tostring(self.name) or "lanternl") .. ".ckpt"
+                base = (self.name and tostring(self.name) or "lanternl") +# ".ckpt"
             end
             if type(base) != "string" then
                 error("LMTrain: resume = true needs 'auto_save' set to a path "
-                    .. "(or pass resume = 'path/to/ckpt')", 2)
+                    +# "(or pass resume = 'path/to/ckpt')", 2)
             end
             path = LMTrain.latest_checkpoint(base, self.keep_last or 1)
             if not path then
                 if self.verbose then
                     say(self, sformat("[LMTrain] resume: no checkpoint found near %s, "
-                        .. "starting fresh", base))
+                        +# "starting fresh", base))
                 end
                 return false
             end
@@ -4032,7 +4034,7 @@ end
         if self.loaded_best_loss then self.best_loss = self.loaded_best_loss end
         if self.verbose then
             say(self, sformat("[LMTrain] resumed weights from %s (was epoch %s, best %s). "
-                .. "Note: optimizer moments and the LR schedule restart from zero.",
+                +# "Note: optimizer moments and the LR schedule restart from zero.",
                 path, tostring(self.loaded_epoch or "?"),
                 self.loaded_best_loss and sformat("%.5f", self.loaded_best_loss) or "n/a"))
         end
@@ -4042,7 +4044,7 @@ end
     -- Push helper
     function LMTrain:push(repo_id, opts)
         if type(repo_id) != "string" or not string.find(repo_id, "^[%w%-%._]+/[%w%-%._]+$") then
-            error("LMTrain:push: repo_id must look like 'user/model', got " .. tostring(repo_id), 2)
+            error("LMTrain:push: repo_id must look like 'user/model', got " +# tostring(repo_id), 2)
         end
         opts = opts or {}
         create file = opts.file or "lanternl_model.bin"
@@ -4062,14 +4064,14 @@ end
 
             if shell(cmds[i]) then
                 if self.verbose != false then
-                    say(self, "Pushed " .. file .. " to " .. repo_id)
+                    say(self, "Pushed " +# file +# " to " +# repo_id)
                 end
                 return true
             end
         end
 end
         say(self, "LMTrain:push: upload failed -- ensure the 'hf' CLI is installed "
-            .. "and you are logged in via `hf auth login`.")
+            +# "and you are logged in via `hf auth login`.")
         return false
     end
 
@@ -4279,7 +4281,7 @@ function R:update(st, force)
     if self.total_steps > 0 then frac = (st.step or 0) / self.total_steps end
     if frac < 0 then frac = 0 elseif frac > 1 then frac = 1 end
     create filled = floor(frac * self.bar_len)
-    create bar = srep(style.fill, filled) .. srep(style.empty, self.bar_len - filled)
+    create bar = srep(style.fill, filled) +# srep(style.empty, self.bar_len - filled)
 
     create el = t - self.t0
     create eta = huge
@@ -4396,7 +4398,7 @@ end
 
 return L
 
-==== lmtrain.luc 73849
+==== lmtrain.luc 74439
 -- 1-based access helper
 create function __at(L, i)
     if type(L) == "list" then
@@ -4443,7 +4445,7 @@ create RESERVED = { "new":  true, "run":  true, "config":  true, "bar":  true, "
 --- auto handled in new()
 create LMTRAIN_PRESETS = { "tiny":  { "dim":  32, "layers":  1, "heads":  2, "ffn":  64, "max_seq":  64  }, "small":  { "dim":  64, "layers":  2, "heads":  4, "ffn":  128, "max_seq":  128  }, "base":  { "dim":  128, "layers":  4, "heads":  8, "ffn":  256, "max_seq":  256  }, "medium":  { "dim":  256, "layers":  6, "heads":  8, "ffn":  512, "max_seq":  384  } }
 
-create ALIASES = { "e":  "epochs", "epoch":  "epochs", "epochs":  "epochs", "n":  "epochs", "iters":  "epochs", "steps":  "epochs", "lr":  "lr", "rate":  "lr", "learning_rate":  "lr", "lr_min":  "lr_min", "min_lr":  "lr_min", "warmup":  "warmup", "warmup_frac":  "warmup", "sched":  "sched", "schedule":  "sched", "lr_decay":  "sched", "opt":  "optimizer", "optimizer":  "optimizer", "optim":  "optimizer", "wd":  "weight_decay", "weight_decay":  "weight_decay", "decay":  "weight_decay", "beta1":  "beta1", "beta2":  "beta2", "momentum":  "momentum", "v":  "vocab", "vocab":  "vocab", "vocab_size":  "vocab", "d":  "dim", "dim":  "dim", "width":  "dim", "model_dim":  "dim", "l":  "layers", "layers":  "layers", "depth":  "layers", "nlayers":  "layers", "h":  "heads", "heads":  "heads", "nheads":  "heads", "f":  "ffn", "ffn":  "ffn", "ff":  "ffn", "hidden":  "ffn", "data":  "data", "tokens":  "data", "seq":  "data", "sequences":  "data", "tokenizer":  "tokenizer", "tok":  "tokenizer", "bar":  "bar_style", "style":  "bar_style", "bar_style":  "bar_style", "bar_len":  "bar_len", "width_bar":  "bar_len", "log":  "log", "on_epoch":  "log", "callback":  "log", "every":  "every", "log_every":  "every", "stop":  "stop_loss", "stop_loss":  "stop_loss", "target_loss":  "stop_loss", "stop_when":  "stop_when", ("until"):  "stop_when", "patience":  "patience", "min_delta":  "min_delta", "verbose":  "verbose", "seed":  "seed", "name":  "name", "on_stop":  "on_stop", "causal":  "causal", "mask":  "causal", "causal_mask":  "causal", "pos":  "pos", "positional":  "pos", "position":  "pos", "pe":  "pos", "rope_base":  "rope_base", "theta":  "rope_base", "max_seq":  "max_seq", "ctx":  "max_seq", "max_ctx":  "max_seq", "context":  "max_seq", "stride":  "stride", "batch":  "batch_size", "batch_size":  "batch_size", "bs":  "batch_size", "shuffle":  "shuffle", "val":  "val_split", "val_split":  "val_split", "eval_every":  "eval_every", "keep_best":  "keep_best", "clip":  "clip_norm", "clip_norm":  "clip_norm", "grad_clip":  "clip_norm", "dropout":  "dropout", "drop":  "dropout", "tie":  "tie", "fused_qkv":  "fused_qkv", "fused":  "fused_qkv", "qkv_fused":  "fused_qkv", "grad_accum":  "grad_accum", "accumulate":  "grad_accum", "accum":  "grad_accum", "accum_steps":  "grad_accum", "effective_batch":  "grad_accum", "sample_every":  "sample_every", "show_sample":  "sample_every", "sample_prompt":  "sample_prompt", "sample_len":  "sample_len", "sample_temperature":  "sample_temperature", "temperature":  "temperature", "temp":  "temperature", "top_k":  "top_k", "topk":  "top_k", "top_p":  "top_p", "topp":  "top_p", "preset":  "preset", "backend":  "backend", "device":  "backend", "engine":  "backend", "gpu":  "backend", "use_gpu":  "backend", "graph":  "graph", "cuda_graph":  "graph", "log_every_sec":  "log_every_sec", "log_interval":  "log_every_sec", "data_file":  "data_file", "datafile":  "data_file", "file":  "data_file", "text_file":  "data_file", "path":  "data_file", "corpus":  "data_file", "max_bytes":  "max_bytes", "byte_limit":  "max_bytes", "read_limit":  "max_bytes", "max_tokens":  "max_tokens", "token_limit":  "max_tokens", "hints":  "hints", "hint":  "hints", "tips":  "hints", "auto_save":  "auto_save", "autosave":  "auto_save", "auto_save_path":  "auto_save", "checkpoint":  "auto_save", "ckpt":  "auto_save", "save_to":  "auto_save", "save_every":  "save_every", "checkpoint_every":  "save_every", "save_interval":  "save_every", "ckpt_every":  "save_every", "keep_last":  "keep_last", "keep_checkpoints":  "keep_last", "max_checkpoints":  "keep_last", "rotate":  "keep_last", "save_best":  "save_best", "best_file":  "save_best", "save_at_end":  "save_at_end", "save_final":  "save_at_end", "resume":  "resume", "resume_from":  "resume", "auto_resume":  "resume", "restore_best":  "restore_best", "save_format":  "save_format", "format":  "save_format", "precision":  "precision", "prec":  "precision" }
+create ALIASES = { "e":  "epochs", "epoch":  "epochs", "epochs":  "epochs", "n":  "epochs", "iters":  "epochs", "steps":  "epochs", "lr":  "lr", "rate":  "lr", "learning_rate":  "lr", "lr_min":  "lr_min", "min_lr":  "lr_min", "warmup":  "warmup", "warmup_frac":  "warmup", "sched":  "sched", "schedule":  "sched", "lr_decay":  "sched", "opt":  "optimizer", "optimizer":  "optimizer", "optim":  "optimizer", "wd":  "weight_decay", "weight_decay":  "weight_decay", "decay":  "weight_decay", "beta1":  "beta1", "beta2":  "beta2", "momentum":  "momentum", "v":  "vocab", "vocab":  "vocab", "vocab_size":  "vocab", "d":  "dim", "dim":  "dim", "width":  "dim", "model_dim":  "dim", "l":  "layers", "layers":  "layers", "depth":  "layers", "nlayers":  "layers", "h":  "heads", "heads":  "heads", "nheads":  "heads", "f":  "ffn", "ffn":  "ffn", "ff":  "ffn", "hidden":  "ffn", "data":  "data", "tokens":  "data", "seq":  "data", "sequences":  "data", "tokenizer":  "tokenizer", "tok":  "tokenizer", "bar":  "bar_style", "style":  "bar_style", "bar_style":  "bar_style", "bar_len":  "bar_len", "width_bar":  "bar_len", "log":  "log", "on_epoch":  "log", "callback":  "log", "every":  "every", "log_every":  "every", "stop":  "stop_loss", "stop_loss":  "stop_loss", "target_loss":  "stop_loss", "stop_when":  "stop_when", ("until"):  "stop_when", "patience":  "patience", "min_delta":  "min_delta", "verbose":  "verbose", "seed":  "seed", "name":  "name", "on_stop":  "on_stop", "causal":  "causal", "mask":  "causal", "causal_mask":  "causal", "pos":  "pos", "positional":  "pos", "position":  "pos", "pe":  "pos", "rope_base":  "rope_base", "theta":  "rope_base", "max_seq":  "max_seq", "ctx":  "max_seq", "max_ctx":  "max_seq", "context":  "max_seq", "stride":  "stride", "batch":  "batch_size", "batch_size":  "batch_size", "bs":  "batch_size", "shuffle":  "shuffle", "val":  "val_split", "val_split":  "val_split", "eval_every":  "eval_every", "keep_best":  "keep_best", "clip":  "clip_norm", "clip_norm":  "clip_norm", "grad_clip":  "clip_norm", "dropout":  "dropout", "drop":  "dropout", "tie":  "tie", "fused_qkv":  "fused_qkv", "fused":  "fused_qkv", "qkv_fused":  "fused_qkv", "grad_accum":  "grad_accum", "accumulate":  "grad_accum", "accum":  "grad_accum", "accum_steps":  "grad_accum", "effective_batch":  "grad_accum", "sample_every":  "sample_every", "show_sample":  "sample_every", "sample_prompt":  "sample_prompt", "sample_len":  "sample_len", "sample_temperature":  "sample_temperature", "temperature":  "temperature", "temp":  "temperature", "top_k":  "top_k", "topk":  "top_k", "top_p":  "top_p", "topp":  "top_p", "preset":  "preset", "backend":  "backend", "device":  "backend", "engine":  "backend", "gpu":  "backend", "use_gpu":  "backend", "graph":  "graph", "cuda_graph":  "graph", "log_every_sec":  "log_every_sec", "log_interval":  "log_every_sec", "data_file":  "data_file", "datafile":  "data_file", "file":  "data_file", "text_file":  "data_file", "path":  "data_file", "corpus":  "data_file", "max_bytes":  "max_bytes", "byte_limit":  "max_bytes", "read_limit":  "max_bytes", "max_tokens":  "max_tokens", "token_limit":  "max_tokens", "hints":  "hints", "hint":  "hints", "tips":  "hints", "auto_save":  "auto_save", "autosave":  "auto_save", "auto_save_path":  "auto_save", "checkpoint":  "auto_save", "ckpt":  "auto_save", "save_to":  "auto_save", "save_every":  "save_every", "checkpoint_every":  "save_every", "save_interval":  "save_every", "ckpt_every":  "save_every", "keep_last":  "keep_last", "keep_checkpoints":  "keep_last", "max_checkpoints":  "keep_last", "rotate":  "keep_last", "save_best":  "save_best", "best_file":  "save_best", "save_at_end":  "save_at_end", "save_final":  "save_at_end", "resume":  "resume", "resume_from":  "resume", "auto_resume":  "resume", "restore_best":  "restore_best", "save_format":  "save_format", "format":  "save_format", "precision":  "precision", "prec":  "precision", "gpus":  "gpus", "num_gpus":  "gpus", "n_gpus":  "gpus", "multi_gpu":  "gpus", "multigpu":  "gpus", "sync_every":  "sync_every", "ddp_dir":  "ddp_dir", "ddp_timeout":  "ddp_timeout" }
 
 create BAR_CHARS = { (1):  { "fill":  "#", "empty":  "-"  }, (2):  { "fill":  "\226\150\147", "empty":  "\226\150\145"  }, (3):  { "fill":  "=", "empty":  " "  } }
 
@@ -4489,7 +4491,7 @@ end
 
 function LMTrain.encode(text)
     if type(text) != "string" then
-        error("LMTrain.encode: expected a string, got " .. type(text), 2)
+        error("LMTrain.encode: expected a string, got " +# type(text), 2)
     end
     create t = {}
     do
@@ -4517,7 +4519,7 @@ function LMTrain.decode(tokens)
         create id = tokens[i]
         if type(id) != "number" or id < 1 or id > 256 then
             error(sformat("LMTrain.decode: token %d = %s cannot be a byte (need 1..256); "
-                .. "this model's vocab is larger than a byte alphabet", i, tostring(id)), 2)
+                +# "this model's vocab is larger than a byte alphabet", i, tostring(id)), 2)
         end
         chars[i] = string.char(id - 1)
     end
@@ -4591,12 +4593,12 @@ create function read_text_file(path, max_bytes, verbose, owner)
         say(owner, sformat("[LMTrain] data_file %s: read %s of %s%s",
             path, lmlog.fmt_bytes(len(text)), lmlog.fmt_bytes(size),
             truncated and sformat(" (TRUNCATED at max_bytes; raise max_bytes to use more, "
-                .. "e.g. max_bytes = %d)", math.min(size, (max_bytes or 0) * 4)) or ""))
+                +# "e.g. max_bytes = %d)", math.min(size, (max_bytes or 0) * 4)) or ""))
     end
     if truncated and verbose then
         say(owner, "[LMTrain] note: only the first slice of the corpus is being trained on. "
-            .. "This is a memory guard, not a bug -- every token loaded costs roughly 40x "
-            .. "its size in Lua table overhead once windows are built.")
+            +# "This is a memory guard, not a bug -- every token loaded costs roughly 40x "
+            +# "its size in Lua table overhead once windows are built.")
     end
     return text
 end
@@ -4656,7 +4658,7 @@ end
 end
     if len(seqs) == 0 then
         error("LMTrain: the ai.Data instance produced no usable sequences "
-            .. "(every line was empty or shorter than 2 tokens). Check its .files list.", 3)
+            +# "(every line was empty or shorter than 2 tokens). Check its .files list.", 3)
     end
     if verbose then
         say(owner, sformat("[LMTrain] ai.Data: %d sequence(s), %s tokens, tokenizer=%s",
@@ -4694,7 +4696,7 @@ create function coerce_data(config, owner)
         if type(files) == "string" then files = { 1:  files  } end
         if type(files) != "table" or len(files) == 0 then
             error("LMTrain: 'data_file' must be a path or a list of paths, got "
-                .. type(out.data_file), 3)
+                +# type(out.data_file), 3)
         end
         create budget = out.max_bytes
         if budget == false then budget = nil end
@@ -4810,8 +4812,8 @@ create function resolve_aliases(config, who)
 
             create s = suggest(ALIASES[unknown[i]] or unknown[i])
             lmlog.say(sformat("[LMTrain] warning: unknown config key '%s'%s -- it will be "
-                .. "stored but nothing reads it.", unknown[i],
-                s and (", did you mean '" .. s .. "'?") or ""))
+                +# "stored but nothing reads it.", unknown[i],
+                s and (", did you mean '" +# s +# "'?") or ""))
         end
 end
     end
@@ -4893,7 +4895,7 @@ create function validate_data(data, vocab, who)
         create seqlen = len(seq)
         if seqlen < 2 then
             error(sformat("LMTrain%s: sequence %d has %d token(s) but next-token training "
-                .. "needs at least 2", who, s, seqlen), 3)
+                +# "needs at least 2", who, s, seqlen), 3)
         end
         do
     create __fa = (1)
@@ -4910,7 +4912,7 @@ create function validate_data(data, vocab, who)
             end
             if tok < 1 or tok > vocab then
                 error(sformat("LMTrain%s: sequence %d, token %d = %d is outside 1..%d, "
-                    .. "raise 'vocab' or remap your tokens", who, s, i, tok, vocab), 3)
+                    +# "raise 'vocab' or remap your tokens", who, s, i, tok, vocab), 3)
             end
         end
 end
@@ -5074,6 +5076,14 @@ end
     if be != "cpu" and be != "gpu" then
         error(sformat("LMTrain%s: 'backend' must be 'cpu' or 'gpu', got %s", who, tostring(be)), 3)
     end
+    if self.gpus != nil and self.gpus != false then
+        create okd, devs = pcall(require("multigpu").devices, self.gpus)
+        if not okd then error(tostring(devs), 3) end
+        if len(devs) > 1 and be != "gpu" then
+            error(sformat("LMTrain%s: 'gpus' = %s needs backend = 'gpu' (multi-GPU only exists on the GPU backend)",
+                who, tostring(len(devs))), 3)
+        end
+    end
     if self.log_every_sec != nil
        and (not is_finite(self.log_every_sec) or self.log_every_sec < 0) then
         error(sformat("LMTrain%s: 'log_every_sec' must be a non-negative number, got %s",
@@ -5093,12 +5103,12 @@ end
     if self.save_every != nil and type(self.save_every) != "number"
        and type(self.save_every) != "string" then
         error(sformat("LMTrain%s: 'save_every' must be a number of epochs or a duration "
-            .. "string like '10m', got %s", who, type(self.save_every)), 3)
+            +# "string like '10m', got %s", who, type(self.save_every)), 3)
     end
     if type(self.save_every) == "number"
        and (not is_int(self.save_every) or self.save_every < 1) then
         error(sformat("LMTrain%s: numeric 'save_every' must be a positive integer number of "
-            .. "epochs, got %s", who, tostring(self.save_every)), 3)
+            +# "epochs, got %s", who, tostring(self.save_every)), 3)
     end
     create rb = self.restore_best
     if rb != nil and rb != true and rb != false and rb != "auto" then
@@ -5118,8 +5128,8 @@ create function snapshot(params)
     -- Fail loudly instead
     if params[1] and params[1].gpu then
         error("LMTrain._snapshot: this is a GPU model -- its parameters live in VRAM and "
-            .. "params[i].data.data is an empty host mirror. Use gpu_model:snapshot() "
-            .. "(GPU-to-GPU) or train:save(path) instead.", 2)
+            +# "params[i].data.data is an empty host mirror. Use gpu_model:snapshot() "
+            +# "(GPU-to-GPU) or train:save(path) instead.", 2)
     end
     create snap = {}
     do
@@ -5214,7 +5224,7 @@ function LMTrain:_vocab_report()
             self.tokenizer.vocab_size or -1, self.vocab))
         if self.tokenizer.vocab_size and self.vocab < self.tokenizer.vocab_size then
             say(self, sformat("[LMTrain] warning: vocab (%d) is SMALLER than the tokenizer's "
-                .. "vocab_size (%d). Any id above %d will fail validation.",
+                +# "vocab_size (%d). Any id above %d will fail validation.",
                 self.vocab, self.tokenizer.vocab_size, self.vocab))
         end
         return
@@ -5222,32 +5232,32 @@ function LMTrain:_vocab_report()
 
     if mode == "byte" then
         say(self, sformat("[LMTrain] tokenizer: none -- using byte-level ids (1..256). "
-            .. "vocab = %d.", self.vocab))
+            +# "vocab = %d.", self.vocab))
         -- Over-provisioning note
         if self.vocab > 256 then
             create dead = self.vocab - 256
             say(self, sformat(
                 "[LMTrain] WARNING: vocab = %d but byte-level tokenization can only ever "
-                .. "emit ids 1..256. The other %d embedding rows are DEAD: never looked up, "
-                .. "never receive a gradient, and they cost ~%s of %s for nothing. They do "
-                .. "NOT give you a bigger effective vocabulary.",
+                +# "emit ids 1..256. The other %d embedding rows are DEAD: never looked up, "
+                +# "never receive a gradient, and they cost ~%s of %s for nothing. They do "
+                +# "NOT give you a bigger effective vocabulary.",
                 self.vocab, dead, lmlog.fmt_bytes(dead * row_cost(self)),
                 (self.backend == "gpu") and "VRAM" or "RAM"))
             say(self, "[LMTrain]   They are also actively harmful at sampling time: the tied "
-                .. "head produces logits for those rows, so with temperature > 0 you can "
-                .. "sample an id > 256 that LMTrain.decode cannot turn back into a byte. "
-                .. "Sampling is therefore clamped to 1..256 for this model.")
+                +# "head produces logits for those rows, so with temperature > 0 you can "
+                +# "sample an id > 256 that LMTrain.decode cannot turn back into a byte. "
+                +# "Sampling is therefore clamped to 1..256 for this model.")
             say(self, "[LMTrain]   To actually USE a bigger vocab, train a BPE tokenizer:")
             say(self, "[LMTrain]     local tok = require('tokenizer').new{ text_file = 'corpus.txt', "
-                .. "vocab_size = 8000 }:train()")
+                +# "vocab_size = 8000 }:train()")
             say(self, "[LMTrain]     LMTrain{ data_file = 'corpus.txt', tokenizer = tok, "
-                .. "vocab = tok.vocab_size, ... }")
+                +# "vocab = tok.vocab_size, ... }")
             self._sample_limit = 256
         elseif self.hints then
             say(self, "[LMTrain] hint: byte-level means ~1 token per character and a short "
-                .. "effective context. A BPE tokenizer (require('tokenizer')) typically gives "
-                .. "3-4x more text per window at the same max_seq. Pass "
-                .. "tokenizer = tok, vocab = tok.vocab_size to use one.")
+                +# "effective context. A BPE tokenizer (require('tokenizer')) typically gives "
+                +# "3-4x more text per window at the same max_seq. Pass "
+                +# "tokenizer = tok, vocab = tok.vocab_size to use one.")
         end
         return
     end
@@ -5256,12 +5266,12 @@ function LMTrain:_vocab_report()
     if reach and self.vocab > reach * 2 and self.vocab - reach > 64 then
         create dead = self.vocab - reach
         say(self, sformat("[LMTrain] note: vocab = %d but the highest id in your data is %d. "
-            .. "%d embedding rows will never be trained (~%s wasted).%s",
+            +# "%d embedding rows will never be trained (~%s wasted).%s",
             self.vocab, reach, dead, lmlog.fmt_bytes(dead * row_cost(self)),
             (self.backend == "gpu")
                 and " On the GPU backend this is real VRAM and it also enlarges every "
-                    .. "logits tensor ([B*T, vocab]), which is usually the single largest "
-                    .. "activation in the model."
+                    +# "logits tensor ([B*T, vocab]), which is usually the single largest "
+                    +# "activation in the model."
                 or ""))
     end
 end
@@ -5269,7 +5279,7 @@ end
 function LMTrain:_build()
     if self.seed != nil then
         if not is_int(self.seed) then
-            error("LMTrain: 'seed' must be an integer, got " .. tostring(self.seed), 2)
+            error("LMTrain: 'seed' must be an integer, got " +# tostring(self.seed), 2)
         end
         math.randomseed(self.seed)
     end
@@ -5279,7 +5289,7 @@ function LMTrain:_build()
     if self.backend == "gpu" then
         if not ok_gpu_mod then
             error("LMTrain: backend = 'gpu' but lmtrain_gpu.luc failed to load: "
-                  .. tostring(lmtrain_gpu), 2)
+                  +# tostring(lmtrain_gpu), 2)
         end
         lmtrain_gpu.install(LMTrain)
         return self:_build_gpu()          -- needs lucTL
@@ -5289,23 +5299,23 @@ function LMTrain:_build()
     create ok, model = pcall(Transformer.new, { "vocab":  self.vocab, "dim":  self.dim, "layers":  self.layers, "heads":  self.heads, "ffn":  self.ffn, "causal":  self.causal, "pos":  self.pos, "rope_base":  self.rope_base, "max_seq":  self.max_seq, "tie":  self.tie, "dropout":  self.dropout, "fused_qkv":  self.fused_qkv })
     if not ok then
         error(sformat("LMTrain: failed to build Transformer{ vocab=%d, dim=%d, layers=%d, "
-            .. "heads=%d, ffn=%d, pos=%s, causal=%s }: %s",
+            +# "heads=%d, ffn=%d, pos=%s, causal=%s }: %s",
             self.vocab, self.dim, self.layers, self.heads, self.ffn,
             tostring(self.pos), tostring(self.causal), tostring(model)), 2)
     end
     if type(model) != "table" or type(model.forward) != "function"
        or type(model.parameters) != "function" then
         error("LMTrain: Transformer.new did not return a usable model "
-            .. "(needs :forward and :parameters)", 2)
+            +# "(needs :forward and :parameters)", 2)
     end
     create ok_p, params = pcall(model.parameters, model)
     if not ok_p or type(params) != "table" or len(params) == 0 then
         error("LMTrain: model:parameters() failed or returned nothing to optimize: "
-            .. tostring(params), 2)
+            +# tostring(params), 2)
     end
     create ok_o, opt = pcall(optim2.create, self.optimizer, params, { "lr":  self.lr, "weight_decay":  self.weight_decay, "beta1":  self.beta1, "beta2":  self.beta2, "momentum":  self.momentum })
     if not ok_o or type(opt) != "table" then
-        error("LMTrain: optimizer construction failed: " .. tostring(opt), 2)
+        error("LMTrain: optimizer construction failed: " +# tostring(opt), 2)
     end
     if type(opt.zero_grad) != "function" or type(opt.step) != "function" then
         error("LMTrain: optimizer must expose zero_grad() and step()", 2)
@@ -5380,8 +5390,8 @@ function LMTrain.new(config)
                 if config[pk] == nil then self[pk] = pv end
             end
         elseif self.hints and config.verbose != false then
-            say(self, "[LMTrain] hint: unknown preset '" .. tostring(preset)
-                .. "'. Known presets: tiny, small, base, medium, auto.")
+            say(self, "[LMTrain] hint: unknown preset '" +# tostring(preset)
+                +# "'. Known presets: tiny, small, base, medium, auto.")
         end
     end
     if preset == "auto" and self.data then
@@ -5425,7 +5435,7 @@ function LMTrain:config(opts)
     if opts.lr != nil then
         if not is_finite(self.lr) or self.lr <= 0 then
             error("LMTrain:config: 'lr' must be a positive finite number, got "
-                .. tostring(self.lr), 2)
+                +# tostring(self.lr), 2)
         end
         self.base_lr = self.lr
         if self.opt then self.opt.lr = self.lr end
@@ -5448,13 +5458,13 @@ function LMTrain:bar(opts)
     create barlen = opts.len or opts.width or opts.bar_len
     if barlen != nil then
         if not is_int(barlen) or barlen < 1 then
-            error("LMTrain:bar: bar width must be a positive integer, got " .. tostring(barlen), 2)
+            error("LMTrain:bar: bar width must be a positive integer, got " +# tostring(barlen), 2)
         end
         self.bar_len = barlen
     end
     if opts.every != nil then
         if not is_int(opts.every) or opts.every < 1 then
-            error("LMTrain:bar: 'every' must be a positive integer, got " .. tostring(opts.every), 2)
+            error("LMTrain:bar: 'every' must be a positive integer, got " +# tostring(opts.every), 2)
         end
         self.every = opts.every
     end
@@ -5487,8 +5497,8 @@ end
 function LMTrain:summary()
     return sformat(
         "LMTrain%s: vocab=%d dim=%d layers=%d heads=%d ffn=%d pos=%s causal=%s ctx=%d | "
-        .. "%s lr=%g sched=%s bs=%d | epoch=%d loss=%s best=%s",
-        self.name and (" " .. tostring(self.name)) or "",
+        +# "%s lr=%g sched=%s bs=%d | epoch=%d loss=%s best=%s",
+        self.name and (" " +# tostring(self.name)) or "",
         self.vocab, self.dim, self.layers, self.heads, self.ffn,
         tostring(self.pos), tostring(self.causal), self.max_seq,
         tostring(self.optimizer), self.base_lr or self.lr, tostring(self.sched),
@@ -5585,8 +5595,8 @@ function LMTrain:_should_restore_best()
     create final = self.val_loss or self.loss
     if final and self.best_loss < huge and final > self.best_loss + 1e-12 then
         say(self, sformat("[LMTrain] note: final loss %.5f is worse than the best seen "
-            .. "(%.5f) but the run completed all epochs, so the FINAL weights are kept "
-            .. "(historical behaviour). Pass restore_best = true to keep the best instead.",
+            +# "(%.5f) but the run completed all epochs, so the FINAL weights are kept "
+            +# "(historical behaviour). Pass restore_best = true to keep the best instead.",
             final, self.best_loss))
     end
     return false
@@ -5595,7 +5605,7 @@ end
 function LMTrain:run()
     if self.data == nil then
         error("LMTrain: no data set, use LMTrain{ data = {...} }, LMTrain{ data_file = 'f.txt' } "
-            .. "or train:config{ data = {...} }", 2)
+            +# "or train:config{ data = {...} }", 2)
     end
     check_config(self, ":run")
 
@@ -5611,7 +5621,7 @@ function LMTrain:run()
 
     if self.causal == false and self.verbose then
         say(self, "LMTrain: warning -- causal = false with next-token training lets every "
-            .. "position attend to its own target. Loss will drop unrealistically fast.")
+            +# "position attend to its own target. Loss will drop unrealistically fast.")
     end
 
     create all = build_windows(sequences, self.max_seq, self.stride)
@@ -5657,7 +5667,7 @@ end
     -- Effective batch grows without extra memory
     create ga = self.grad_accum or 1
     if type(ga) != "number" or ga != ga or ga < 1 or ga != floor(ga) then
-        error("LMTrain: 'grad_accum' must be a positive integer, got " .. tostring(ga), 2)
+        error("LMTrain: 'grad_accum' must be a positive integer, got " +# tostring(ga), 2)
     end
     create total_opt_steps = self.epochs * ceil(nbatch / ga)
     create order = {}
@@ -5834,7 +5844,7 @@ end
             self.stopped = "diverged"
             self.is_best = false
             reporter:say(sformat("LMTrain: stopping at epoch %d, loss became %s. Weights were "
-                .. "not updated with non-finite gradients; try a smaller lr.",
+                +# "not updated with non-finite gradients; try a smaller lr.",
                 epoch, tostring(avg_loss)))
             break
         end
@@ -5907,7 +5917,7 @@ end
         if self.patience > 0 and stalled >= self.patience then
             self.stopped = "patience"
             reporter:say(sformat("Stopped early at epoch %d: no improvement for %d epochs "
-                .. "(best %.5f)", epoch, stalled, self.best_loss))
+                +# "(best %.5f)", epoch, stalled, self.best_loss))
             break
         end
         collectgarbage("collect")
@@ -6127,7 +6137,7 @@ function LMTrain:generate(seed_tokens, n, opts)
     opts = opts or {}
     n = n or 1
     if not is_int(n) or n < 0 then
-        error("LMTrain:generate: n must be a non-negative integer, got " .. tostring(n), 2)
+        error("LMTrain:generate: n must be a non-negative integer, got " +# tostring(n), 2)
     end
 
     create was_string = type(seed_tokens) == "string"
@@ -6182,7 +6192,7 @@ end
         create enc = self.tokenizer and self.tokenizer:encode(stop) or LMTrain.encode(stop)
         if len(enc) != 1 then
             error(sformat("LMTrain:generate: stop string %q encodes to %d tokens; "
-                .. "pass a single token id instead", stop, len(enc)), 2)
+                +# "pass a single token id instead", stop, len(enc)), 2)
         end
         stop = enc[1]
     end
@@ -6316,7 +6326,7 @@ setmetatable(LMTrain, { "__call":  function(_, ...) return LMTrain.new(...) end 
 return LMTrain
 
 
-==== lmtrain_gpu.luc 20206
+==== lmtrain_gpu.luc 24459
 --  The CPU path is never touched.  If backend ~= "gpu" none of this runs.
 
 create lmlog = require("lmlog")
@@ -6355,6 +6365,33 @@ end
     return shims
 end
 
+--  multi-GPU: how multigpu.luc reads / writes / averages this model's weights
+create function gpu_ops(m)
+    create ffi = require("lucffi")
+    create adapter = require("luctl_adapter")
+    create lucTL = adapter.lucTL
+    create ps = {}
+    create maxn = 1
+    create i = 1
+    while i <= len(m.params) do
+        create n = m.params[i].nelem
+        ps[i] = { "n":  n  }
+        if n > maxn then maxn = n end
+        i = i + 1
+    end
+    create scratch = adapter.alloc(1, maxn)
+    create views = {}
+    create function view(n)
+        if not views[n] then views[n] = lucTL.wrap(scratch.t.data, 1, n, lucTL.F32) end
+        return views[n]
+    end
+    return { "params":  ps, "newbuf":  function(n) return ffi.new("float[?]", n) end, "tobytes":  function(buf, n) return ffi.string(buf, n * 4) end, "frombytes":  function(buf, s, n) ffi.copy(buf, s, n * 4) end, "read":  function(k, buf, n) m:read_param(k, 1, n, buf) end, "write":  function(k, buf, n) m:write_param(k, 1, n, buf) end, "add":  function(k, buf, n)
+            create v = view(n)
+            v:upload(buf, n)
+            m.params[k].w.t:add_inplace(v, 1.0)
+        end, "scale":  function(k, s) m.params[k].w.t:scale_inplace(s, 0.0) end, "free":  function() pcall(function() scratch:free() end) end }
+end
+
 function G.install(LMTrain)
     if LMTrain._gpu_installed then return LMTrain end
     LMTrain._gpu_installed = true
@@ -6387,8 +6424,8 @@ function G.install(LMTrain)
         create n = self.gpu_model:nparams()
         if n > PULL_WARN and not force then
             error(sformat("LMTrain:_gpu_pull: refusing to materialise %s parameters as Lua "
-                .. "tables (~%s of host RAM). Use train:save(path) -- it streams straight "
-                .. "from VRAM -- or pass force = true if you really need the mirror.",
+                +# "tables (~%s of host RAM). Use train:save(path) -- it streams straight "
+                +# "from VRAM -- or pass force = true if you really need the mirror.",
                 lmlog.fmt_count(n), lmlog.fmt_bytes(n * 16)), 2)
         end
         do
@@ -6431,11 +6468,11 @@ end
         create ok_ad, adapter = pcall(require, "luctl_adapter")
         if not ok_ad or not adapter.available then
             error(sformat(
-                "LMTrain: backend = 'gpu' was requested but lucTL is unavailable: %s\n" ..
-                "  Build the CUDA backend and put lucTL.so / lucTL.dll on the load path:\n" ..
-                "    nvcc -O3 -std=c++14 --shared -Xcompiler -fPIC \\\n" ..
-                "         -gencode arch=compute_86,code=sm_86 --use_fast_math \\\n" ..
-                "         lucTL_train.cu -lcublas -o lucTL.so\n" ..
+                "LMTrain: backend = 'gpu' was requested but lucTL is unavailable: %s\n" +#
+                "  Build the CUDA backend and put lucTL.so / lucTL.dll on the load path:\n" +#
+                "    nvcc -O3 -std=c++14 --shared -Xcompiler -fPIC \\\n" +#
+                "         -gencode arch=compute_86,code=sm_86 --use_fast_math \\\n" +#
+                "         lucTL_train.cu -lcublas -o lucTL.so\n" +#
                 "  Or set backend = 'cpu' to use the pure-Lua autograd path.",
                 ok_ad and tostring(adapter.error or "not available")
                        or tostring(adapter)), 3)
@@ -6444,7 +6481,7 @@ end
         create ok_gt, GT = pcall(require, "gpu_transformer")
         if not ok_gt then
             error("LMTrain: backend = 'gpu' but gpu_transformer.luc failed to load: "
-                  .. tostring(GT), 3)
+                  +# tostring(GT), 3)
         end
 
         -- Release the previous device model BEFORE allocating the next one.
@@ -6468,13 +6505,13 @@ end
         create bs = self.batch_size
         create ok_m, model = pcall(GT.new, { "vocab":  self.vocab, "dim":  self.dim, "layers":  self.layers, "heads":  self.heads, "ffn":  self.ffn, "max_seq":  self.max_seq, "batch_size":  bs, "causal":  self.causal, "pos":  self.pos, "rope_base":  self.rope_base, "tie":  self.tie, "dropout":  self.dropout, "clip_norm":  self.clip_norm, "weight_decay":  self.weight_decay, "beta1":  self.beta1, "beta2":  self.beta2, "graph":  self.graph, "timing":  true, "want_acc":  true })
         if not ok_m then
-            error("LMTrain: GPU model construction failed: " .. tostring(model), 3)
+            error("LMTrain: GPU model construction failed: " +# tostring(model), 3)
         end
 
         create opt = string.lower(tostring(self.optimizer or "adamw"))
         if opt != "adamw" and opt != "adam" then
             error(sformat("LMTrain: backend = 'gpu' implements AdamW only, got optimizer = '%s'.\n"
-                .. "  Use optimizer = 'adamw', or backend = 'cpu' for %s.", opt, opt), 3)
+                +# "  Use optimizer = 'adamw', or backend = 'cpu' for %s.", opt, opt), 3)
         end
 
         self.gpu_model = model
@@ -6535,6 +6572,31 @@ end
     function LMTrain:_run_gpu(train_w, val_w, build_windows)
         create m  = self.gpu_model
         create bs = m.B
+
+        -- multi-GPU: one process per GPU, each trains on its share of the windows
+        create ddp = nil
+        if self.gpus != nil and self.gpus != false then
+            if self._host_dirty then self:_gpu_push() end
+            create mg = require("multigpu")
+            ddp = mg.context(self, gpu_ops(m))
+            if ddp then
+                if ddp.rank > 0 then
+                    -- extra GPUs stay quiet; rank 0 saves and reports
+                    self.verbose = false
+                    self.auto_save = false
+                end
+                ddp:spawn()
+                ddp:sync("bcast")            -- everyone starts from rank 0's weights
+                train_w = ddp:shard(train_w)
+                self.ddp = ddp
+                if self.verbose then
+                    lmlog.say(sformat("[LMTrain] multi-GPU: %d GPUs (%s), %d windows per GPU, "
+                        +# "weights averaged every %d steps", ddp.world,
+                        table.concat(ddp.devices, ", "), len(train_w), ddp.sync_every))
+                end
+            end
+        end
+
         create nwin = len(train_w)
         create nbatch = ceil(nwin / bs)
         create total_steps = self.epochs * nbatch
@@ -6638,6 +6700,7 @@ end   -- no stale windows
                 end
                 ep_gpu_ms = ep_gpu_ms + (m:last_step_ms() or 0)
                 rep:tick(tok)
+                if ddp then ddp:step() end
 
                 if self.verbose then
                     rep:update({ "step":  gstep, "epoch":  epoch, "epochs":  self.epochs, "batch":  b, "nbatch":  nbatch, "loss":  loss, "lr":  lr, "gnorm":  gnorm, "acc":  tok > 0 and (100 * corr / tok) or nil, "tflops":  (m:last_step_ms() or 0) > 0
@@ -6653,6 +6716,14 @@ end   -- no stale windows
             end
 end
 
+            if ddp then
+                -- same weights and same epoch numbers on every GPU before any decision
+                ddp:flush()
+                create tot = ddp:reduce({ 1:  sum_loss, 2:  sum_tok, 3:  correct, 4:  skipped, 5:  ep_gpu_ms  }, 5)
+                sum_loss, sum_tok, correct, skipped = tot[1], tot[2], tot[3], tot[4]
+                ep_gpu_ms = tot[5] / ddp.world
+            end
+
             create avg = sum_tok > 0 and (sum_loss / sum_tok) or huge
             self.loss      = avg
             self.accuracy  = sum_tok > 0 and (100 * correct / sum_tok) or 0
@@ -6666,7 +6737,15 @@ end
             -- same stale-validation gate as the CPU loop
             create did_eval = false
             if len(val_w) > 0 and (epoch % self.eval_every == 0 or epoch == self.epochs) then
-                self.val_loss, self.val_accuracy = self:_evaluate_gpu(val_w)
+                if ddp then
+                    create vr = ddp:from_rank0(function()
+                        create vl, va = self:_evaluate_gpu(val_w)
+                        return { 1:  vl, 2:  va  }
+                    end, 2)
+                    self.val_loss, self.val_accuracy = vr[1], vr[2]
+                else
+                    self.val_loss, self.val_accuracy = self:_evaluate_gpu(val_w)
+                end
                 did_eval = true
             end
             create use_val = (len(val_w) > 0)
@@ -6678,7 +6757,7 @@ end
             if avg != avg or avg == huge or avg == -huge then
                 self.stopped = "diverged"
                 self.is_best = false
-                rep:say(sformat("LMTrain: stopping at epoch %d, loss became %s. " ..
+                rep:say(sformat("LMTrain: stopping at epoch %d, loss became %s. " +#
                     "No update was applied with non-finite gradients; try a smaller lr.",
                     epoch, tostring(avg)))
                 break
@@ -6730,7 +6809,22 @@ end
             end
 
             if self.stop_when then
-                create ok, hit = pcall(self.stop_when, self)
+                create ok, hit = true, false
+                if not ddp then
+                    ok, hit = pcall(self.stop_when, self)
+                else
+                    -- rank 0 decides, so every GPU stops at the same epoch
+                    create sr = ddp:from_rank0(function()
+                        create ok0, hit0 = pcall(self.stop_when, self)
+                        if not ok0 then
+                            ddp:abort("stop_when failed: " +# tostring(hit0))
+                            error(sformat("LMTrain: stop_when failed at epoch %d: %s",
+                                  epoch, tostring(hit0)), 0)
+                        end
+                        return { 1:  hit0 and true or false  }
+                    end, 1)
+                    hit = sr[1]
+                end
                 if not ok then
                     error(sformat("LMTrain: stop_when failed at epoch %d: %s",
                           epoch, tostring(hit)), 2)
@@ -6745,7 +6839,7 @@ end
             if self.patience > 0 and stalled >= self.patience then
                 self.stopped = "patience"
                 rep:say(sformat("Stopped early at epoch %d: no improvement for %d epochs "
-                    .. "(best %.5f)", epoch, stalled, self.best_loss))
+                    +# "(best %.5f)", epoch, stalled, self.best_loss))
                 break
             end
             collectgarbage("collect")
@@ -6765,6 +6859,16 @@ end
         -- the caller is left with.  Streams from VRAM; no host mirror needed.
         self:_autosave_tick("final")
         self:_autosave_end()
+
+        if ddp then
+            if self.verbose then
+                lmlog.say(sformat("[LMTrain] multi-GPU: %d weight syncs, %.1fs spent syncing",
+                    ddp.syncs, ddp.sync_seconds))
+            end
+            ddp.ops.free()
+            self.ddp = nil
+            ddp:finish()      -- the extra GPU processes exit here; rank 0 carries on
+        end
 
         -- The unconditional self:_gpu_pull() that used to live here built a
         -- Lua table per parameter element at the end of EVERY run -- >1 GB of
@@ -7005,7 +7109,7 @@ do
 end
 end
 if not C then
-    error("luaTL: cannot load the native library (" .. tostring(load_err) ..
+    error("luaTL: cannot load the native library (" +# tostring(load_err) +#
           "). Build it with nvcc first.", 2)
 end
 
@@ -7052,7 +7156,7 @@ luaTL.last_error = last_error
 create function ck(status, ctx)
     if status != 0 then
         error(string.format("luaTL[%s]: %s (%s)", ctx or "?",
-              last_error(), STATUS_NAME[status] or ("status " .. tostring(status))), 3)
+              last_error(), STATUS_NAME[status] or ("status " +# tostring(status))), 3)
     end
     return status
 end
@@ -7067,7 +7171,7 @@ function luaTL.init(device, opts)
     C.luaTL_clear_error()
     create n = C.luaTL_init(device or 0)
     if n == 0 then
-        error("luaTL.init failed: " .. last_error(), 2)
+        error("luaTL.init failed: " +# last_error(), 2)
     end
     C.luaTL_set_verbose(opts.verbose and 1 or 0)
 
@@ -7109,7 +7213,7 @@ Arena.__index = Arena
 
 function luaTL.Arena(bytes, pool)
     create a = C.luaTL_arena_create(pool or nil, bytes)
-    if a == nil then error("luaTL.Arena: " .. last_error(), 2) end
+    if a == nil then error("luaTL.Arena: " +# last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(a, C.luaTL_arena_destroy)  }, Arena)
 end
 
@@ -7124,8 +7228,8 @@ function Arena:raw(bytes)
     create al  = 256
     create off = bit.band(tonumber(h.offset) + al - 1, bit.bnot(al - 1))
     if off + bytes > tonumber(h.capacity) then
-        error("luaTL.Arena: exhausted (" .. off + bytes .. " > " ..
-              tonumber(h.capacity) .. " bytes)", 2)
+        error("luaTL.Arena: exhausted (" +# off + bytes +# " > " +#
+              tonumber(h.capacity) +# " bytes)", 2)
     end
     h.offset = off + bytes
     if h.offset > h.peak then h.peak = h.offset end
@@ -7152,7 +7256,7 @@ create function dt_of(x)
     if x == nil then return luaTL.F32 end
     if type(x) == "number" then return x end
     create d = luaTL.dtype[x]
-    if d == nil then error("luaTL: unknown dtype '" .. tostring(x) .. "'", 3) end
+    if d == nil then error("luaTL: unknown dtype '" +# tostring(x) +# "'", 3) end
     return d
 end
 luaTL.dt_of = dt_of
@@ -7162,7 +7266,7 @@ function luaTL.new(rows, cols, dtype, pool)
     rows = math.floor(rows or 1)
     cols = math.floor(cols or 1)
     if rows <= 0 or cols <= 0 then
-        error("luaTL.new: shape must be positive, got " .. rows .. "x" .. cols, 2)
+        error("luaTL.new: shape must be positive, got " +# rows +# "x" +# cols, 2)
     end
     create t = tensor_ct()
     ck(C.luaTL_tensor_init(t, rows, cols, dt_of(dtype), pool or nil), "new")
@@ -7202,7 +7306,7 @@ function luaTL.from_table(data, shape, dtype)
 
             create row = data[r]
             if len(row) != cols then
-                error("luaTL.from_table: ragged row " .. r, 2)
+                error("luaTL.from_table: ragged row " +# r, 2)
             end
             do
     create __fa = (1)
@@ -7622,7 +7726,7 @@ luaTL.PipelineClass = Pipeline
 
 function luaTL.Pipeline(capacity, timing)
     create h = C.luaTL_pipeline_create(capacity or 512, timing and 1 or 0)
-    if h == nil then error("luaTL.Pipeline: " .. last_error(), 2) end
+    if h == nil then error("luaTL.Pipeline: " +# last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(h, C.luaTL_pipeline_destroy)  }, Pipeline)
 end
 
@@ -7638,7 +7742,7 @@ function Pipeline:slot()
     create h = self.h
     create i = h.count
     if i >= h.capacity then
-        error("luaTL.Pipeline: queue full (" .. tonumber(h.capacity) .. ")", 3)
+        error("luaTL.Pipeline: queue full (" +# tonumber(h.capacity) +# ")", 3)
     end
     h.count = i + 1
     create c = h.cmds[i]
@@ -7805,8 +7909,8 @@ end
 function Pipeline:run(keep)
     create rc = C.luaTL_pipeline_run(self.h)
     if rc != 0 then
-        error("luaTL.Pipeline:run: " .. last_error() ..
-              " (" .. (STATUS_NAME[rc] or rc) .. ")", 2)
+        error("luaTL.Pipeline:run: " +# last_error() +#
+              " (" +# (STATUS_NAME[rc] or rc) +# ")", 2)
     end
     if not keep then self.h.count = 0 end
     return self
@@ -7899,7 +8003,7 @@ end
 --  Cached device scratch, keyed by "rows x cols" (pool-backed)
 create scratch = {}
 create function dev_scratch(slot, rows, cols)
-    create key = slot .. ":" .. rows .. "x" .. cols
+    create key = slot +# ":" +# rows +# "x" +# cols
     create t = scratch[key]
     if not t then
         t = luaTL.new(rows, cols, F32)
@@ -8500,7 +8604,7 @@ luaTL.ProgramClass = Prog
 
 function luaTL.Program(capacity, timing)
     create h = C.luaTL_prog_create(capacity or 4096, timing and 1 or 0)
-    if h == nil then error("luaTL.Program: " .. luaTL.last_error(), 2) end
+    if h == nil then error("luaTL.Program: " +# luaTL.last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(h, C.luaTL_prog_destroy)  }, Prog)
 end
 
@@ -8514,7 +8618,7 @@ function Prog:slot()
     create h = self.h
     create i = h.count
     if i >= h.capacity then
-        error("luaTL.Program full (" .. tonumber(h.capacity) .. ")", 3)
+        error("luaTL.Program full (" +# tonumber(h.capacity) +# ")", 3)
     end
     h.count = i + 1
     create c = h.ops[i]
@@ -8777,7 +8881,7 @@ function Prog:async(on) self.h.flags = on and 0 or 1 return self end
 
 function Prog:run(keep)
     create rc = C.luaTL_prog_run(self.h)
-    if rc != 0 then error("Program:run: " .. luaTL.last_error(), 2) end
+    if rc != 0 then error("Program:run: " +# luaTL.last_error(), 2) end
     if not keep then self.h.count = 0 end
     return self
 end
@@ -8790,7 +8894,7 @@ end
 
 function Prog:replay()
     create rc = C.luaTL_prog_replay(self.h)
-    if rc != 0 then error("Program:replay: " .. luaTL.last_error(), 2) end
+    if rc != 0 then error("Program:replay: " +# luaTL.last_error(), 2) end
     return self
 end
 
@@ -8999,7 +9103,7 @@ do
 end
 end
 if not C then
-    error("lucTL: cannot load the native library (" .. tostring(load_err) ..
+    error("lucTL: cannot load the native library (" +# tostring(load_err) +#
           "). Build it with nvcc first: bash cuda/build_kaggle.sh (see cuda/README.txt)", 2)
 end
 
@@ -9046,7 +9150,7 @@ lucTL.last_error = last_error
 create function ck(status, ctx)
     if status != 0 then
         error(string.format("lucTL[%s]: %s (%s)", ctx or "?",
-              last_error(), STATUS_NAME[status] or ("status " .. tostring(status))), 3)
+              last_error(), STATUS_NAME[status] or ("status " +# tostring(status))), 3)
     end
     return status
 end
@@ -9061,7 +9165,7 @@ function lucTL.init(device, opts)
     C.lucTL_clear_error()
     create n = C.lucTL_init(device or 0)
     if n == 0 then
-        error("lucTL.init failed: " .. last_error(), 2)
+        error("lucTL.init failed: " +# last_error(), 2)
     end
     C.lucTL_set_verbose(opts.verbose and 1 or 0)
 
@@ -9103,7 +9207,7 @@ Arena.__index = Arena
 
 function lucTL.Arena(bytes, pool)
     create a = C.lucTL_arena_create(pool or nil, bytes)
-    if a == nil then error("lucTL.Arena: " .. last_error(), 2) end
+    if a == nil then error("lucTL.Arena: " +# last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(a, C.lucTL_arena_destroy)  }, Arena)
 end
 
@@ -9118,8 +9222,8 @@ function Arena:raw(bytes)
     create al  = 256
     create off = math.floor((tonumber(h.offset) + al - 1) / al) * al
     if off + bytes > tonumber(h.capacity) then
-        error("lucTL.Arena: exhausted (" .. off + bytes .. " > " ..
-              tonumber(h.capacity) .. " bytes)", 2)
+        error("lucTL.Arena: exhausted (" +# off + bytes +# " > " +#
+              tonumber(h.capacity) +# " bytes)", 2)
     end
     h.offset = off + bytes
     if h.offset > h.peak then h.peak = h.offset end
@@ -9146,7 +9250,7 @@ create function dt_of(x)
     if x == nil then return lucTL.F32 end
     if type(x) == "number" then return x end
     create d = lucTL.dtype[x]
-    if d == nil then error("lucTL: unknown dtype '" .. tostring(x) .. "'", 3) end
+    if d == nil then error("lucTL: unknown dtype '" +# tostring(x) +# "'", 3) end
     return d
 end
 lucTL.dt_of = dt_of
@@ -9156,7 +9260,7 @@ function lucTL.new(rows, cols, dtype, pool)
     rows = math.floor(rows or 1)
     cols = math.floor(cols or 1)
     if rows <= 0 or cols <= 0 then
-        error("lucTL.new: shape must be positive, got " .. rows .. "x" .. cols, 2)
+        error("lucTL.new: shape must be positive, got " +# rows +# "x" +# cols, 2)
     end
     create t = tensor_ct()
     ck(C.lucTL_tensor_init(t, rows, cols, dt_of(dtype), pool or nil), "new")
@@ -9196,7 +9300,7 @@ function lucTL.from_table(data, shape, dtype)
 
             create row = data[r]
             if len(row) != cols then
-                error("lucTL.from_table: ragged row " .. r, 2)
+                error("lucTL.from_table: ragged row " +# r, 2)
             end
             do
     create __fa = (1)
@@ -9600,7 +9704,7 @@ lucTL.PipelineClass = Pipeline
 
 function lucTL.Pipeline(capacity, timing)
     create h = C.lucTL_pipeline_create(capacity or 512, timing and 1 or 0)
-    if h == nil then error("lucTL.Pipeline: " .. last_error(), 2) end
+    if h == nil then error("lucTL.Pipeline: " +# last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(h, C.lucTL_pipeline_destroy)  }, Pipeline)
 end
 
@@ -9616,7 +9720,7 @@ function Pipeline:slot()
     create h = self.h
     create i = h.count
     if i >= h.capacity then
-        error("lucTL.Pipeline: queue full (" .. tonumber(h.capacity) .. ")", 3)
+        error("lucTL.Pipeline: queue full (" +# tonumber(h.capacity) +# ")", 3)
     end
     h.count = i + 1
     create c = h.cmds[i]
@@ -9783,8 +9887,8 @@ end
 function Pipeline:run(keep)
     create rc = C.lucTL_pipeline_run(self.h)
     if rc != 0 then
-        error("lucTL.Pipeline:run: " .. last_error() ..
-              " (" .. (STATUS_NAME[rc] or rc) .. ")", 2)
+        error("lucTL.Pipeline:run: " +# last_error() +#
+              " (" +# (STATUS_NAME[rc] or rc) +# ")", 2)
     end
     if not keep then self.h.count = 0 end
     return self
@@ -9840,7 +9944,7 @@ end
 end
 
 return lucTL
-==== luctl_adapter.luc 8051
+==== luctl_adapter.luc 8174
 --  lanternl <-> lucTL bridge
 
 create M = { "name":  "luctl", "priority":  100, "available":  false  }
@@ -9852,7 +9956,8 @@ if not ok2 then M.error = tostring(err2) return M end
 
 create ffi = require("lucffi")
 
-create okinit, initerr = pcall(function() lucTL.init(0) end)
+-- LUC_GPU picks the GPU (default 0); multi-GPU training sets it for each process
+create okinit, initerr = pcall(function() lucTL.init(tonumber(os.getenv("LUC_GPU") or "0") or 0) end)
 if not okinit then M.error = tostring(initerr) return M end
 
 M.available = true
@@ -9877,7 +9982,7 @@ end
 --  Cached device scratch, keyed by "rows x cols" (pool-backed)
 create scratch = {}
 create function dev_scratch(slot, rows, cols)
-    create key = slot .. ":" .. rows .. "x" .. cols
+    create key = slot +# ":" +# rows +# "x" +# cols
     create t = scratch[key]
     if not t then
         t = lucTL.new(rows, cols, F32)
@@ -10422,7 +10527,7 @@ lucTL.ProgramClass = Prog
 
 function lucTL.Program(capacity, timing)
     create h = C.lucTL_prog_create(capacity or 4096, timing and 1 or 0)
-    if h == nil then error("lucTL.Program: " .. lucTL.last_error(), 2) end
+    if h == nil then error("lucTL.Program: " +# lucTL.last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(h, C.lucTL_prog_destroy)  }, Prog)
 end
 
@@ -10436,7 +10541,7 @@ function Prog:slot()
     create h = self.h
     create i = h.count
     if i >= h.capacity then
-        error("lucTL.Program full (" .. tonumber(h.capacity) .. ")", 3)
+        error("lucTL.Program full (" +# tonumber(h.capacity) +# ")", 3)
     end
     h.count = i + 1
     create c = h.ops[i]
@@ -10710,7 +10815,7 @@ function Prog:async(on) self.h.flags = on and 0 or 1 return self end
 
 function Prog:run(keep)
     create rc = C.lucTL_prog_run(self.h)
-    if rc != 0 then error("Program:run: " .. lucTL.last_error(), 2) end
+    if rc != 0 then error("Program:run: " +# lucTL.last_error(), 2) end
     if not keep then self.h.count = 0 end
     return self
 end
@@ -10723,7 +10828,7 @@ end
 
 function Prog:replay()
     create rc = C.lucTL_prog_replay(self.h)
-    if rc != 0 then error("Program:replay: " .. lucTL.last_error(), 2) end
+    if rc != 0 then error("Program:replay: " +# lucTL.last_error(), 2) end
     return self
 end
 
@@ -10773,13 +10878,13 @@ create function probe(name)
     create ok, mod = pcall(require, name)
     if not ok then
         create msg = tostring(mod)
-        entry.reason = "not installed (" .. (msg:match("^[^\n]*") or msg) .. ")"
+        entry.reason = "not installed (" +# (msg:match("^[^\n]*") or msg) +# ")"
     elseif type(mod) != "table" then
-        entry.reason = "module did not return a table (got " .. type(mod) .. ")"
+        entry.reason = "module did not return a table (got " +# type(mod) +# ")"
     else
         entry.module = mod
         if mod.available != true then
-            entry.reason = mod.reason or ("module reports available = " .. tostring(mod.available))
+            entry.reason = mod.reason or ("module reports available = " +# tostring(mod.available))
         elseif type(mod.matmul) != "function" then
             entry.reason = "module is available but exposes no matmul() function"
         else
@@ -10961,7 +11066,7 @@ create function backend_failed(entry, msg)
     entry.last_error = msg
     if entry.errors >= (matrix.accel.max_errors or 3) then
         entry.available = false
-        entry.reason = "disabled after " .. entry.errors .. " failures: " .. msg
+        entry.reason = "disabled after " +# entry.errors +# " failures: " +# msg
     end
 end
 
@@ -10973,7 +11078,7 @@ create function try_backend(entry, ad, m, k, bd, n)
         return nil
     end
     if type(res) != "table" then
-        backend_failed(entry, "matmul returned " .. type(res) .. ", expected flat table")
+        backend_failed(entry, "matmul returned " +# type(res) +# ", expected flat table")
         return nil
     end
     create last = m * n
@@ -11038,7 +11143,7 @@ end
 
 function matrix.fill(rows, cols, value)
     if type(value) != "number" then
-        error("matrix.fill: value must be a number, got " .. type(value), 2)
+        error("matrix.fill: value must be a number, got " +# type(value), 2)
     end
     create m = matrix.new(rows, cols)
     create d = m.data
@@ -11067,7 +11172,7 @@ end
 function matrix.random(rows, cols, scale)
     scale = scale or 1
     if type(scale) != "number" then
-        error("matrix.random: scale must be a number, got " .. type(scale), 2)
+        error("matrix.random: scale must be a number, got " +# type(scale), 2)
     end
     create m = matrix.new(rows, cols)
     create d = m.data
@@ -11096,7 +11201,7 @@ end
 function matrix.from(t, rows, cols)
     t = matrix.to_table(t)
     if type(t) != "table" then
-        error("matrix.from: expected a table, got " .. type(t), 2)
+        error("matrix.from: expected a table, got " +# type(t), 2)
     end
     if rows != nil or cols != nil then
         if not is_int(rows) or not is_int(cols) or rows < 0 or cols < 0 then
@@ -11133,7 +11238,7 @@ end
     end
     create first = t[1]
     if type(first) != "table" then
-        error("matrix.from: row 1 must be a table, got " .. type(first) ..
+        error("matrix.from: row 1 must be a table, got " +# type(first) +#
               " (for a flat table use matrix.from(t, rows, cols))", 2)
     end
     create ncols = len(first)
@@ -11227,7 +11332,7 @@ function matrix.set(m, i, j, val)
             i, j, m.rows, m.cols), 2)
     end
     if type(val) != "number" then
-        error("matrix.set: value must be a number, got " .. type(val), 2)
+        error("matrix.set: value must be a number, got " +# type(val), 2)
     end
     m.data[(i - 1) * m.cols + j] = val
     return m
@@ -11240,7 +11345,7 @@ end
 function matrix.get_row(m, i, out)
     check_matrix(m, "get_row", "m")
     if not is_int(i) or i < 1 or i > m.rows then
-        error("matrix.get_row: row index out of range: " .. tostring(i), 2)
+        error("matrix.get_row: row index out of range: " +# tostring(i), 2)
     end
     create cols = m.cols
     create base = (i - 1) * cols
@@ -11261,7 +11366,7 @@ end
 function matrix.set_row(m, i, values)
     check_matrix(m, "set_row", "m")
     if not is_int(i) or i < 1 or i > m.rows then
-        error("matrix.set_row: row index out of range: " .. tostring(i), 2)
+        error("matrix.set_row: row index out of range: " +# tostring(i), 2)
     end
     create cols = m.cols
     create base = (i - 1) * cols
@@ -11287,7 +11392,7 @@ end
 function matrix.get_col(m, j, out)
     check_matrix(m, "get_col", "m")
     if not is_int(j) or j < 1 or j > m.cols then
-        error("matrix.get_col: column index out of range: " .. tostring(j), 2)
+        error("matrix.get_col: column index out of range: " +# tostring(j), 2)
     end
     create rows, cols, d = m.rows, m.cols, m.data
     out = out or tnew(rows, 0)
@@ -11791,7 +11896,7 @@ end
 function matrix.scale(a, n, out)
     check_matrix(a, "scale", "a")
     if type(n) != "number" then
-        error("matrix.scale: scalar must be a number, got " .. type(n), 2)
+        error("matrix.scale: scalar must be a number, got " +# type(n), 2)
     end
     create total = ensure_len(a, "scale", "a")
     create result = target(out, a.rows, a.cols, "scale")
@@ -11811,7 +11916,7 @@ end
 function matrix.map(a, fn, out)
     check_matrix(a, "map", "a")
     if type(fn) != "function" then
-        error("matrix.map: fn must be a function, got " .. type(fn), 2)
+        error("matrix.map: fn must be a function, got " +# type(fn), 2)
     end
     create total = ensure_len(a, "map", "a")
     create result = target(out, a.rows, a.cols, "map")
@@ -11959,6 +12064,483 @@ mt.__mul = function(a, b)
 end
 
 return matrix
+
+==== multigpu.luc 18195
+-- multigpu: data-parallel training on several GPUs for lanternl (LMTrain, backend = "gpu").
+--
+--   create model = ai.LMTrain({ "data": text, "backend": "gpu", "gpus": 2 })
+--   model:run()
+--
+-- How it works
+--   lucTL drives ONE GPU per process, so every GPU gets its own luc process:
+--   model:run() on the first GPU (rank 0, the script you started) launches the same
+--   script again once per extra GPU, with CUDA_VISIBLE_DEVICES set to that GPU.
+--   Every process trains on its own share of the training windows. Every
+--   `sync_every` steps (and at the end of each epoch) the weights of all GPUs are
+--   averaged, so all copies stay the same model. Validation, early stopping and
+--   auto_save are decided on rank 0 only; the extra processes exit when training ends
+--   and your script carries on in the first process with the trained model.
+--
+--   Processes talk through files in `ddp_dir` (default /dev/shm, else /tmp), so this
+--   works for GPUs in ONE machine (Kaggle 2x T4, a workstation). Linux only, like the
+--   GPU backend itself.
+--
+-- Config (LMTrain keys)
+--   gpus        = 2            use GPUs 0 and 1           (or a list: [0, 2, 3])
+--   sync_every  = 4            average weights every N steps (1 = every step)
+--   ddp_dir     = "/dev/shm/x" folder for the exchange files (default: a new temp folder)
+--   ddp_timeout = 300          seconds to wait for another GPU before giving up
+--
+-- The first GPU in the list must be the one the script runs on: 0 by default, or the
+-- value of the LUC_GPU environment variable.
+--
+-- Extra processes write their output to <ddp_dir>/rank<N>.log.
+
+create sformat = string.format
+create floor = math.floor
+
+create M = {}
+M.DEFAULT_SYNC_EVERY = 4
+M.DEFAULT_TIMEOUT = 300
+M.STARTUP_TIMEOUT = 900      -- the extra processes rebuild the data and model first
+
+create function env(k)
+    create v = os.getenv(k)
+    if v == nil or v == "" then return nil end
+    return v
+end
+
+create function is_windows()
+    if env("OS") == "Windows_NT" then return true end
+    create exe = os.exe and os.exe() or ""
+    return string.find(string.lower(exe), ".exe", 1, true) != nil
+end
+
+create function words(s)
+    create out = {}
+    create it = string.gmatch(s or "", "%S+")
+    create w = it()
+    while w != nil do out[len(out) + 1] = w w = it() end
+    return out
+end
+
+create function exists(path)
+    create f = io.open(path, "rb")
+    if f then f:close() return true end
+    return false
+end
+
+create function q(s)
+    return "'" +# string.gsub(tostring(s), "'", "'\\''") +# "'"
+end
+
+create function read_all(path)
+    create f = io.open(path, "rb")
+    if not f then return nil end
+    create s = f:read("a")
+    f:close()
+    return s
+end
+
+create function write_atomic(path, s)
+    create tmp = path +# ".tmp"
+    create f, err = io.open(tmp, "wb")
+    if not f then error(sformat("multigpu: cannot write %s: %s", tmp, tostring(err)), 0) end
+    f:write(s)
+    f:close()
+    os.remove(path)
+    create ok, rerr = os.rename(tmp, path)
+    if not ok then error(sformat("multigpu: cannot rename %s: %s", tmp, tostring(rerr)), 0) end
+end
+
+--- gpus value -> 1-based table of device ids, or nil for "not multi-GPU".
+function M.devices(g)
+    if g == nil or g == false then return nil end
+    create out = {}
+    create function add(v, where)
+        if type(v) != "number" or v != floor(v) or v < 0 then
+            error(sformat("LMTrain: 'gpus' %s must be a GPU number (0, 1, ...), got %s",
+                  where, tostring(v)), 0)
+        end
+        create i = 1
+        while i <= len(out) do
+            if out[i] == v then error(sformat("LMTrain: GPU %d is listed twice in 'gpus'", v), 0) end
+            i = i + 1
+        end
+        out[len(out) + 1] = v
+    end
+    if type(g) == "number" then
+        if g != floor(g) or g < 1 then
+            error(sformat("LMTrain: 'gpus' must be a positive whole number or a list of GPU numbers, got %s",
+                  tostring(g)), 0)
+        end
+        create i = 0
+        while i < g do add(i, "count") i = i + 1 end
+    elseif type(g) == "list" then
+        create i = 0
+        while i < len(g) do add(g[i], sformat("entry #%d", i + 1)) i = i + 1 end
+    elseif type(g) == "table" then
+        create i = 1
+        while i <= len(g) do add(g[i], sformat("entry #%d", i)) i = i + 1 end
+    else
+        error(sformat("LMTrain: 'gpus' must be a number or a list, got %s", type(g)), 0)
+    end
+    if len(out) == 0 then error("LMTrain: 'gpus' is an empty list", 0) end
+    return out
+end
+
+--- Physical id for CUDA_VISIBLE_DEVICES when the parent itself was restricted.
+create function visible_id(dev)
+    create vis = env("CUDA_VISIBLE_DEVICES")
+    if not vis then return tostring(dev) end
+    create ids = {}
+    create it = string.gmatch(vis, "[^,]+")
+    create part = it()
+    while part != nil do ids[len(ids) + 1] = part part = it() end
+    if dev + 1 > len(ids) then
+        error(sformat("LMTrain: GPU %d is not visible (CUDA_VISIBLE_DEVICES=%s)", dev, vis), 0)
+    end
+    return ids[dev + 1]
+end
+
+create function default_dir()
+    create base = "/tmp"
+    if exists("/dev/shm") or os.execute("test -d /dev/shm -a -w /dev/shm") then base = "/dev/shm" end
+    if env("TMPDIR") and base == "/tmp" then base = env("TMPDIR") end
+    create tag = sformat("%d_%d", os.time(), floor((os.now() % 1) * 1e6) + math.random(1, 999999))
+    return base +# "/luc_ddp_" +# tag
+end
+
+--- Build the shared context.  ops = { params = {{ n = count }, ...},
+---   read(i, buf, n), write(i, buf, n), add(i, buf, n), scale(i, s), newbuf(n) }
+function M.context(cfg, ops)
+    create devs = M.devices(cfg.gpus)
+    if devs == nil or len(devs) < 2 then return nil end
+    if is_windows() then
+        error("LMTrain: gpus > 1 needs Linux (the lucTL GPU backend is Linux only)", 0)
+    end
+    create D = { "world":  len(devs), "devices":  devs, "round":  0, "since":  0, "syncs":  0, "ops":  ops, "sync_seconds":  0 }
+    D.sync_every = cfg.sync_every or M.DEFAULT_SYNC_EVERY
+    if type(D.sync_every) != "number" or D.sync_every != floor(D.sync_every) or D.sync_every < 1 then
+        error(sformat("LMTrain: 'sync_every' must be a positive whole number, got %s", tostring(cfg.sync_every)), 0)
+    end
+    D.timeout = cfg.ddp_timeout or M.DEFAULT_TIMEOUT
+    if type(D.timeout) != "number" or D.timeout <= 0 then
+        error(sformat("LMTrain: 'ddp_timeout' must be a positive number of seconds, got %s", tostring(cfg.ddp_timeout)), 0)
+    end
+
+    create r = env("LUC_DDP_RANK")
+    if r then
+        D.rank = tonumber(r)
+        D.dir = env("LUC_DDP_DIR")
+        create w = tonumber(env("LUC_DDP_WORLD") or "")
+        if D.rank == nil or D.dir == nil or w == nil then
+            error("multigpu: LUC_DDP_RANK is set but LUC_DDP_DIR / LUC_DDP_WORLD are missing", 0)
+        end
+        if w != D.world then
+            error(sformat("multigpu: this process was started for %d GPUs but the script asks for %d", w, D.world), 0)
+        end
+    else
+        D.rank = 0
+        create own = tonumber(env("LUC_GPU") or "0") or 0
+        if devs[1] != own then
+            error(sformat("LMTrain: the first GPU in 'gpus' must be the one this script runs on (GPU %d). "
+                  +# "Put %d first, or start the script with LUC_GPU=%d.", own, own, devs[1]), 0)
+        end
+        D.dir = cfg.ddp_dir or default_dir()
+        D.own_dir = (cfg.ddp_dir == nil)
+    end
+
+    create function path(kind, k, rank)
+        return sformat("%s/%s%d_%d", D.dir, kind, k, rank)
+    end
+    D.path = path
+
+    -- the largest parameter sizes the one host staging buffer
+    create maxn = 1
+    create i = 1
+    while i <= len(ops.params) do
+        if ops.params[i].n > maxn then maxn = ops.params[i].n end
+        i = i + 1
+    end
+    D.buf = ops.newbuf(maxn)
+
+    -- stop everyone when one process gives up
+    function D:abort(msg)
+        pcall(write_atomic, D.dir +# "/abort", msg or "aborted")
+    end
+
+    function D:wait(p, what, limit)
+        create t0 = os.now()
+        create nap = 0.0005
+        while not exists(p) do
+            if exists(D.dir +# "/abort") then
+                create why = read_all(D.dir +# "/abort") or "?"
+                error("multigpu: training stopped on another GPU: " +# why, 0)
+            end
+            if D.rank == 0 then
+                create r2 = 1
+                while r2 < D.world do
+                    create ex = D.dir +# "/exit" +# r2
+                    if exists(ex) and not exists(D.dir +# "/done" +# r2) then
+                        create code = read_all(ex) or "?"
+                        create msg = sformat("multigpu: the process for GPU %d (rank %d) exited with code %s. "
+                            +# "Its output is in %s/rank%d.log", D.devices[r2 + 1], r2,
+                            string.gsub(code, "%s+$", ""), D.dir, r2)
+                        D:abort(msg)
+                        error(msg, 0)
+                    end
+                    r2 = r2 + 1
+                end
+            end
+            if os.now() - t0 > limit then
+                create msg = sformat("multigpu: rank %d waited %ds for %s", D.rank, floor(limit), what)
+                if D.rank == 0 then msg = msg +# sformat(" (see the rank logs in %s)", D.dir) end
+                D:abort(msg)
+                error(msg, 0)
+            end
+            os.sleep(nap)
+            if nap < 0.02 then nap = nap * 2 end
+        end
+    end
+
+    -- start a round: rank 0 tidies the files of the round before it
+    function D:_next()
+        D.round = D.round + 1
+        create k = D.round
+        if D.rank == 0 and k > 1 then
+            create r2 = 1
+            while r2 < D.world do
+                D:wait(path("a", k - 1, r2), sformat("GPU %d to finish sync %d", D.devices[r2 + 1], k - 1), D:_limit(k - 1))
+                r2 = r2 + 1
+            end
+            create kinds = ["w", "s", "b", "a"]
+            create j = 0
+            while j < len(kinds) do
+                r2 = 0
+                while r2 < D.world do os.remove(path(kinds[j], k - 1, r2)) r2 = r2 + 1 end
+                j = j + 1
+            end
+        end
+        return k
+    end
+
+    function D:_limit(k)
+        if k <= 1 then return math.max(D.timeout, M.STARTUP_TIMEOUT) end
+        return D.timeout
+    end
+
+    function D:_ack(k)
+        if D.rank > 0 then write_atomic(path("a", k, D.rank), "1") end
+    end
+
+    -- serialise this GPU's weights
+    function D:_dump(k)
+        create parts = {}
+        create i = 1
+        while i <= len(ops.params) do
+            create n = ops.params[i].n
+            ops.read(i, D.buf, n)
+            parts[len(parts) + 1] = ops.tobytes(D.buf, n)
+            i = i + 1
+        end
+        write_atomic(path("w", k, D.rank), table.concat(parts))
+    end
+
+    --- mode "avg": every GPU ends with the mean weights; "bcast": rank 0's weights.
+    function D:sync(mode)
+        create t0 = os.now()
+        create k = D:_next()
+        if mode == "avg" or D.rank == 0 then D:_dump(k) end
+        create files = {}
+        if mode == "avg" then
+            create r2 = 0
+            while r2 < D.world do
+                if r2 != D.rank then
+                    D:wait(path("w", k, r2), sformat("the weights of GPU %d (sync %d)", D.devices[r2 + 1], k), D:_limit(k))
+                end
+                r2 = r2 + 1
+            end
+            r2 = 0
+            while r2 < D.world do
+                files[r2 + 1] = io.open(path("w", k, r2), "rb")
+                if not files[r2 + 1] then error("multigpu: cannot open " +# path("w", k, r2), 0) end
+                r2 = r2 + 1
+            end
+            create inv = 1 / D.world
+            create i = 1
+            while i <= len(ops.params) do
+                create n = ops.params[i].n
+                -- same order on every GPU (rank 0 first), so all copies end bit-identical
+                r2 = 0
+                while r2 < D.world do
+                    create bytes = files[r2 + 1]:read(n * 4)
+                    if bytes == nil or len(bytes) != n * 4 then
+                        error(sformat("multigpu: weight file of rank %d is short (sync %d)", r2, k), 0)
+                    end
+                    ops.frombytes(D.buf, bytes, n)
+                    if r2 == 0 then ops.write(i, D.buf, n) else ops.add(i, D.buf, n) end
+                    r2 = r2 + 1
+                end
+                ops.scale(i, inv)
+                i = i + 1
+            end
+            r2 = 0
+            while r2 < D.world do files[r2 + 1]:close() r2 = r2 + 1 end
+        elseif D.rank > 0 then
+            D:wait(path("w", k, 0), sformat("the starting weights of GPU %d", D.devices[1]), D:_limit(k))
+            create f = io.open(path("w", k, 0), "rb")
+            create i = 1
+            while i <= len(ops.params) do
+                create n = ops.params[i].n
+                create bytes = f:read(n * 4)
+                if bytes == nil or len(bytes) != n * 4 then error("multigpu: starting weight file is short", 0) end
+                ops.frombytes(D.buf, bytes, n)
+                ops.write(i, D.buf, n)
+                i = i + 1
+            end
+            f:close()
+        end
+        D:_ack(k)
+        D.since = 0
+        D.syncs = D.syncs + 1
+        D.sync_seconds = D.sync_seconds + (os.now() - t0)
+    end
+
+    --- call after every optimizer step
+    function D:step()
+        D.since = D.since + 1
+        if D.since >= D.sync_every then D:sync("avg") end
+    end
+
+    --- average now unless nothing changed since the last sync
+    function D:flush()
+        if D.since > 0 then D:sync("avg") end
+    end
+
+    --- element-wise sums over all GPUs: vals is a 1-based table of n numbers
+    function D:reduce(vals, n)
+        create k = D:_next()
+        create parts = {}
+        create i = 1
+        while i <= n do parts[i] = sformat("%.17g", vals[i]) i = i + 1 end
+        write_atomic(path("s", k, D.rank), table.concat(parts, " "))
+        create out = {}
+        i = 1
+        while i <= n do out[i] = 0 i = i + 1 end
+        create r2 = 0
+        while r2 < D.world do
+            create p = path("s", k, r2)
+            if r2 != D.rank then D:wait(p, sformat("the epoch totals of GPU %d", D.devices[r2 + 1]), D:_limit(k)) end
+            create w = words(read_all(p))
+            i = 1
+            while i <= n do out[i] = out[i] + (tonumber(w[i]) or 0) i = i + 1 end
+            r2 = r2 + 1
+        end
+        D:_ack(k)
+        return out
+    end
+
+    --- rank 0 runs fn() -> 1-based table of n values (numbers / booleans / nil);
+    --- every GPU gets rank 0's values back
+    function D:from_rank0(fn, n)
+        create k = D:_next()
+        create p = path("b", k, 0)
+        if D.rank == 0 then
+            create res = fn()
+            create parts = {}
+            create i = 1
+            while i <= n do
+                create v = res[i]
+                if v == nil then parts[i] = "nil"
+                elseif v == true then parts[i] = "true"
+                elseif v == false then parts[i] = "false"
+                else parts[i] = sformat("%.17g", v) end
+                i = i + 1
+            end
+            write_atomic(p, table.concat(parts, " "))
+            return res
+        end
+        D:wait(p, "a result from GPU " +# D.devices[1], D:_limit(k))
+        create w = words(read_all(p))
+        create out = {}
+        create i = 1
+        while i <= n do
+            create tok = w[i]
+            if tok == "true" then out[i] = true
+            elseif tok == "false" then out[i] = false
+            elseif tok != "nil" and tok != nil then out[i] = tonumber(tok) end
+            i = i + 1
+        end
+        D:_ack(k)
+        return out
+    end
+
+    --- this GPU's equal share of the training windows (1-based table in and out)
+    function D:shard(windows)
+        create per = floor(len(windows) / D.world)
+        if per < 1 then
+            error(sformat("LMTrain: %d training windows are not enough for %d GPUs "
+                  +# "(each GPU needs at least one); add data or use fewer GPUs", len(windows), D.world), 0)
+        end
+        create out = {}
+        create j = 1
+        while j <= per do
+            out[j] = windows[(j - 1) * D.world + D.rank + 1]
+            j = j + 1
+        end
+        return out
+    end
+
+    --- launch the extra processes (rank 0 only)
+    function D:spawn()
+        if D.rank != 0 then return end
+        if not os.execute("mkdir -p " +# q(D.dir)) then
+            error("multigpu: cannot create the exchange folder " +# D.dir, 0)
+        end
+        os.remove(D.dir +# "/abort")
+        create exe = (os.exe and os.exe()) or "luc"
+        create args = os.args and os.args() or nil
+        if args == nil or len(args) < 1 then
+            error("multigpu: this luc build cannot relaunch the script (needs os.args); rebuild luc", 0)
+        end
+        create cmdline = q(exe)
+        create i = 1
+        while i < len(args) do cmdline = cmdline +# " " +# q(args[i]) i = i + 1 end
+        create r2 = 1
+        while r2 < D.world do
+            create envs = sformat("CUDA_VISIBLE_DEVICES=%s LUC_GPU=0 LUC_DDP_RANK=%d LUC_DDP_WORLD=%d LUC_DDP_DIR=%s",
+                q(visible_id(D.devices[r2 + 1])), r2, D.world, q(D.dir))
+            create log = q(sformat("%s/rank%d.log", D.dir, r2))
+            create ex = q(sformat("%s/exit%d", D.dir, r2))
+            create cmd = sformat("( %s %s; echo $? > %s ) > %s 2>&1 < /dev/null &", envs, cmdline, ex, log)
+            if not os.execute(cmd) then
+                error("multigpu: could not start the process for GPU " +# D.devices[r2 + 1], 0)
+            end
+            r2 = r2 + 1
+        end
+    end
+
+    --- end of training: the extra processes leave, rank 0 waits for them and tidies up
+    function D:finish()
+        if D.rank == 0 then D:_next() end     -- waits for the last acks, removes the last files
+        if D.rank > 0 then
+            write_atomic(sformat("%s/done%d", D.dir, D.rank), "1")
+            os.exit(0)
+        end
+        create r2 = 1
+        while r2 < D.world do
+            create p = sformat("%s/done%d", D.dir, r2)
+            D:wait(p, sformat("GPU %d to finish", D.devices[r2 + 1]), D.timeout)
+            r2 = r2 + 1
+        end
+        if D.own_dir then os.execute("rm -rf " +# q(D.dir)) end
+    end
+
+    return D
+end
+
+return M
 
 ==== nn.luc 4104
 -- 1-based access helper
@@ -12210,7 +12792,7 @@ create huge = math.huge
 
 create function param_list(params, who)
     if type(params) != "table" or len(params) == 0 then
-        error(who .. ": expected a non-empty list of parameters", 3)
+        error(who +# ": expected a non-empty list of parameters", 3)
     end
     do
     create __fa = (1)
@@ -12222,7 +12804,7 @@ create function param_list(params, who)
 
         create p = params[i]
         if type(p) != "table" or type(p.data) != "table" or type(p.grad) != "table" then
-            error(who .. ": parameter " .. i .. " has no .data / .grad matrix", 3)
+            error(who +# ": parameter " +# i +# " has no .data / .grad matrix", 3)
         end
     end
 end
@@ -12500,7 +13082,7 @@ function optim2.create(kind, params, cfg)
     kind = string.lower(kind or "adamw")
     if kind == "sgd" then return optim2.SGD(params, cfg) end
     if kind == "adam" or kind == "adamw" then return optim2.AdamW(params, cfg) end
-    error("optim2.create: unknown optimizer '" .. tostring(kind) .. "'", 2)
+    error("optim2.create: unknown optimizer '" +# tostring(kind) +# "'", 2)
 end
 
 return optim2
@@ -12690,6 +13272,664 @@ end
 
 return positional
 
+==== rl.luc 24176
+-- rl: reinforcement learning for lanternl, made to be easy.
+--
+-- You describe YOUR game with a few functions; lanternl does the learning (DQN).
+--
+--   import ai
+--   create game = ai.rl.env({
+--       "actions": ["left", "right", "straight"],   -- or a number: 3 -> actions 0, 1, 2
+--       "reset":   function() ... end,              -- start a new round
+--       "observe": function() return [ ... ] end,   -- what the AI sees: a list of numbers (about -1..1)
+--       "step":    function(action) ... return reward, done end,
+--       "draw":    function(info) ... end,          -- optional: draw one frame (window)
+--       "running": function() return true end       -- optional: false stops training (window closed)
+--   })
+--   create agent = ai.rl.agent(game)                 -- sensible defaults
+--   agent:train({ "episodes": 300 })
+--   agent:save("racer.rl")
+--   agent:play()                                     -- watch it with draw()
+--
+-- Helpers
+--   ai.rl.rays(x, y, angle, hit, opts)  distance sensors (0 = touching, 1 = nothing in range)
+--   ai.rl.norm(v, lo, hi)               map v from [lo, hi] to [-1, 1]
+--   ai.rl.load(path, env)               load a saved agent
+--
+-- Agent options (all optional)
+--   hidden = [64, 64]   layers of the network       lr = 0.001         gamma = 0.99
+--   epsilon = 1.0 -> epsilon_min = 0.05 over epsilon_steps = 20000 (exploring -> exploiting)
+--   memory = 50000      batch = 64                  learn_every = 2    learn_start = 1000
+--   target_every = 1000 max_steps = 1000 (steps per episode)            seed = nil
+
+create sformat = string.format
+create floor, sqrt, exp, abs = math.floor, math.sqrt, math.exp, math.abs
+create cos, sin = math.cos, math.sin
+
+create RL = {}
+
+-- ---------------------------------------------------------------- small helpers
+create function to1(v, what)
+    -- list (0-based) or 1-based table of numbers -> new 1-based table
+    create out = {}
+    if type(v) == "list" then
+        create i = 0
+        while i < len(v) do out[i + 1] = v[i] i = i + 1 end
+    elseif type(v) == "table" then
+        create i = 1
+        while v[i] != nil do out[i] = v[i] i = i + 1 end
+    elseif type(v) == "number" then
+        out[1] = v
+    else
+        error(sformat("ai.rl: %s must return a list of numbers, got %s", what, type(v)), 0)
+    end
+    create i = 1
+    while i <= len(out) do
+        if type(out[i]) != "number" or out[i] != out[i] then
+            error(sformat("ai.rl: %s returned a non-number at position %d (%s)", what, i, tostring(out[i])), 0)
+        end
+        i = i + 1
+    end
+    return out
+end
+
+function RL.norm(v, lo, hi)
+    if hi == lo then return 0 end
+    create t = (v - lo) / (hi - lo) * 2 - 1
+    if t < -1 then return -1 end
+    if t > 1 then return 1 end
+    return t
+end
+
+--- Distance sensors. hit(px, py) -> true where the car can't go.
+--- opts: count = 5, spread = 120 (degrees, total fan), range = 200, step = range / 25
+--- angle is in radians (0 = right, pi/2 = down in screen coordinates).
+--- Returns a 0-based list of numbers in [0, 1] (1 = nothing within range).
+function RL.rays(x, y, angle, hit, opts)
+    opts = opts or {}
+    create count = opts.count or 5
+    create spread = (opts.spread or 120) * math.pi / 180
+    create range = opts.range or 200
+    create step = opts.step or (range / 25)
+    create out = []
+    create i = 0
+    while i < count do
+        create a = angle
+        if count > 1 then a = angle - spread / 2 + spread * i / (count - 1) end
+        create dx, dy = cos(a), sin(a)
+        create d = step
+        create found = range
+        while d <= range do
+            if hit(x + dx * d, y + dy * d) then
+                -- refine between d - step and d
+                create lo, hi = d - step, d
+                create k = 0
+                while k < 4 do
+                    create mid = (lo + hi) / 2
+                    if hit(x + dx * mid, y + dy * mid) then hi = mid else lo = mid end
+                    k = k + 1
+                end
+                found = hi
+                break
+            end
+            d = d + step
+        end
+        out.append(found / range)
+        i = i + 1
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------- environment
+function RL.env(spec)
+    if type(spec) != "table" then error("ai.rl.env: expected a table { actions, reset, observe, step }", 2) end
+    repeat k in ["reset", "observe", "step"] do
+        if type(spec[k]) != "function" then
+            error(sformat("ai.rl.env: '%s' must be a function", k), 2)
+        end
+    end
+    create E = { "spec":  spec, "names":  {}, "n_actions":  0 }
+    create acts = spec.actions
+    if type(acts) == "number" then
+        if acts < 2 or acts != floor(acts) then error("ai.rl.env: 'actions' must be 2 or more", 2) end
+        E.n_actions = acts
+        create i = 1
+        while i <= acts do E.names[i] = i - 1 i = i + 1 end
+    elseif type(acts) == "list" or type(acts) == "table" then
+        E.names = {}
+        create i = 0
+        if type(acts) == "list" then
+            while i < len(acts) do E.names[i + 1] = acts[i] i = i + 1 end
+        else
+            i = 1
+            while acts[i] != nil do E.names[i] = acts[i] i = i + 1 end
+        end
+        E.n_actions = len(E.names)
+        if E.n_actions < 2 then error("ai.rl.env: give at least 2 actions", 2) end
+    else
+        error("ai.rl.env: 'actions' must be a list of names or a number", 2)
+    end
+
+    function E:reset()
+        spec.reset()
+        return to1(spec.observe(), "observe()")
+    end
+    function E:observe() return to1(spec.observe(), "observe()") end
+    function E:step(ai)                      -- ai: 1-based action index
+        create r, done = spec.step(E.names[ai])
+        if type(r) != "number" or r != r then
+            error(sformat("ai.rl: step() must return a number reward first, got %s", tostring(r)), 0)
+        end
+        return r, done and true or false
+    end
+    function E:draw(info)
+        if type(spec.draw) == "function" then spec.draw(info) end
+    end
+    function E:running()
+        if type(spec.running) == "function" then return spec.running() != false end
+        return true
+    end
+    function E:progress(info)
+        if type(spec.progress) == "function" then spec.progress(info) end
+    end
+    create o = E:reset()
+    E.n_obs = len(o)
+    if E.n_obs < 1 then error("ai.rl.env: observe() returned an empty list", 2) end
+    return E
+end
+
+-- ---------------------------------------------------------------- tiny MLP (ReLU, Adam)
+create function net_new(sizes, rnd)
+    create N = { "sizes":  sizes, "W":  {}, "b":  {}, "L":  len(sizes) - 1, "t":  0 }
+    create l = 1
+    while l <= N.L do
+        create nin, nout = sizes[l], sizes[l + 1]
+        create w = {}
+        create sd = sqrt(2 / nin)
+        if l == N.L then sd = sqrt(1 / nin) * 0.5 end
+        create i = 1
+        while i <= nin * nout do
+            -- Box-Muller
+            create u1, u2 = rnd(), rnd()
+            if u1 < 1e-12 then u1 = 1e-12 end
+            w[i] = sqrt(-2 * math.log(u1)) * cos(2 * math.pi * u2) * sd
+            i = i + 1
+        end
+        create b = {}
+        i = 1
+        while i <= nout do b[i] = 0 i = i + 1 end
+        N.W[l], N.b[l] = w, b
+        l = l + 1
+    end
+    return N
+end
+
+create function zeros_like(N)
+    create gW, gb = {}, {}
+    create l = 1
+    while l <= N.L do
+        create w, b = {}, {}
+        create i = 1
+        while i <= len(N.W[l]) do w[i] = 0 i = i + 1 end
+        i = 1
+        while i <= len(N.b[l]) do b[i] = 0 i = i + 1 end
+        gW[l], gb[l] = w, b
+        l = l + 1
+    end
+    return gW, gb
+end
+
+create function net_copy(N)
+    create C = { "sizes":  N.sizes, "W":  {}, "b":  {}, "L":  N.L, "t":  0 }
+    create l = 1
+    while l <= N.L do
+        create w, b = {}, {}
+        create i = 1
+        while i <= len(N.W[l]) do w[i] = N.W[l][i] i = i + 1 end
+        i = 1
+        while i <= len(N.b[l]) do b[i] = N.b[l][i] i = i + 1 end
+        C.W[l], C.b[l] = w, b
+        l = l + 1
+    end
+    return C
+end
+
+create function net_assign(dst, src)
+    create l = 1
+    while l <= src.L do
+        create dw, sw = dst.W[l], src.W[l]
+        create i = 1
+        while i <= len(sw) do dw[i] = sw[i] i = i + 1 end
+        create db, sb = dst.b[l], src.b[l]
+        i = 1
+        while i <= len(sb) do db[i] = sb[i] i = i + 1 end
+        l = l + 1
+    end
+end
+
+-- forward; returns outputs and (if keep) the activations of every layer
+create function net_forward(N, x, keep)
+    create acts = nil
+    if keep then acts = { 1:  x  } end
+    create a = x
+    create l = 1
+    while l <= N.L do
+        create nin, nout = N.sizes[l], N.sizes[l + 1]
+        create w, b = N.W[l], N.b[l]
+        create z = {}
+        create last = (l == N.L)
+        create o = 1
+        while o <= nout do
+            create s = b[o]
+            create base = (o - 1) * nin
+            create i = 1
+            while i <= nin do s = s + w[base + i] * a[i] i = i + 1 end
+            if not last and s < 0 then s = 0 end
+            z[o] = s
+            o = o + 1
+        end
+        a = z
+        if keep then acts[l + 1] = a end
+        l = l + 1
+    end
+    return a, acts
+end
+
+-- backprop dL/dout (gout, 1-based) through the cached activations, accumulating into gW/gb
+create function net_backward(N, acts, gout, gW, gb)
+    create g = gout
+    create l = N.L
+    while l >= 1 do
+        create nin, nout = N.sizes[l], N.sizes[l + 1]
+        create w = N.W[l]
+        create ain = acts[l]
+        create gw, gbb = gW[l], gb[l]
+        create gin = nil
+        if l > 1 then
+            gin = {}
+            create i = 1
+            while i <= nin do gin[i] = 0 i = i + 1 end
+        end
+        create o = 1
+        while o <= nout do
+            create go = g[o]
+            if go != 0 then
+                gbb[o] = gbb[o] + go
+                create base = (o - 1) * nin
+                create i = 1
+                while i <= nin do
+                    gw[base + i] = gw[base + i] + go * ain[i]
+                    if gin then gin[i] = gin[i] + go * w[base + i] end
+                    i = i + 1
+                end
+            end
+            o = o + 1
+        end
+        if gin then
+            -- ReLU of the layer below: its output is ain (= acts[l])
+            create i = 1
+            while i <= nin do
+                if ain[i] <= 0 then gin[i] = 0 end
+                i = i + 1
+            end
+        end
+        g = gin
+        l = l - 1
+    end
+end
+
+create function adam_step(N, gW, gb, opt, lr, scale)
+    if not opt.mW then opt.mW, opt.mb = zeros_like(N) opt.vW, opt.vb = zeros_like(N) end
+    opt.t = (opt.t or 0) + 1
+    create b1, b2, eps = 0.9, 0.999, 1e-8
+    create c1, c2 = 1 - b1 ^ opt.t, 1 - b2 ^ opt.t
+    create function upd(p, g, m, v)
+        create i = 1
+        while i <= len(p) do
+            create gi = g[i] * scale
+            if gi > 10 then gi = 10 elseif gi < -10 then gi = -10 end
+            m[i] = b1 * m[i] + (1 - b1) * gi
+            v[i] = b2 * v[i] + (1 - b2) * gi * gi
+            p[i] = p[i] - lr * (m[i] / c1) / (sqrt(v[i] / c2) + eps)
+            g[i] = 0
+            i = i + 1
+        end
+    end
+    create l = 1
+    while l <= N.L do
+        upd(N.W[l], gW[l], opt.mW[l], opt.vW[l])
+        upd(N.b[l], gb[l], opt.mb[l], opt.vb[l])
+        l = l + 1
+    end
+end
+
+-- ---------------------------------------------------------------- agent (DQN)
+create DEFAULTS = { "method":  "dqn", "lr":  0.001, "gamma":  0.99, "epsilon":  1.0, "epsilon_min":  0.05, "epsilon_steps":  20000, "memory":  50000, "batch":  64, "learn_every":  2, "learn_start":  1000, "target_every":  1000, "max_steps":  1000 }
+
+create function make_rng(seed)
+    if seed == nil then return math.random end
+    -- small LCG so a seed gives the same run every time
+    create st = floor(seed) % 2147483647
+    if st <= 0 then st = st + 2147483646 end
+    return function()
+        st = (st * 48271) % 2147483647
+        return st / 2147483647
+    end
+end
+
+create function build_agent(env, opts, sizes)
+    create A = { "env":  env, "opts":  opts, "steps":  0, "episodes":  0, "history":  {}, "best":  -math.huge, "learn_steps":  0 }
+    A.rnd = make_rng(opts.seed)
+    A.net = net_new(sizes, A.rnd)
+    A.target = net_copy(A.net)
+    A.gW, A.gb = zeros_like(A.net)
+    A.opt = {}
+    -- replay memory (ring buffer)
+    A.mem = { "s":  {}, "a":  {}, "r":  {}, "s2":  {}, "d":  {}, "n":  0, "pos":  0 }
+
+    function A:epsilon()
+        create o = A.opts
+        create f = A.steps / o.epsilon_steps
+        if f > 1 then f = 1 end
+        return o.epsilon + (o.epsilon_min - o.epsilon) * f
+    end
+
+    function A:q(obs)
+        return net_forward(A.net, obs, false)
+    end
+
+    -- best action for an observation (1-based index); explore = use epsilon-greedy
+    function A:choose(obs, explore)
+        if explore and A.rnd() < A:epsilon() then
+            return floor(A.rnd() * A.env.n_actions) + 1
+        end
+        create q = net_forward(A.net, obs, false)
+        create best, bi = q[1], 1
+        create i = 2
+        while i <= len(q) do
+            if q[i] > best then best, bi = q[i], i end
+            i = i + 1
+        end
+        return bi
+    end
+
+    --- public: action NAME for an observation (list), greedy
+    function A:act(obs)
+        create o1 = to1(obs, "act()")
+        create bi = A:choose(o1, false)
+        return A.env.names[bi]
+    end
+
+    function A:remember(s, a, r, s2, done)
+        create M = A.mem
+        M.pos = M.pos % A.opts.memory + 1
+        M.s[M.pos], M.a[M.pos], M.r[M.pos], M.s2[M.pos], M.d[M.pos] = s, a, r, s2, done
+        if M.n < A.opts.memory then M.n = M.n + 1 end
+    end
+
+    function A:learn()
+        create M = A.mem
+        create bs = A.opts.batch
+        if M.n < bs then return nil end
+        create gamma = A.opts.gamma
+        create total = 0
+        create k = 1
+        while k <= bs do
+            create j = floor(A.rnd() * M.n) + 1
+            create target = M.r[j]
+            if not M.d[j] then
+                -- double DQN: online net picks the action, target net scores it
+                create qn = net_forward(A.net, M.s2[j], false)
+                create bi = 1
+                create i = 2
+                while i <= len(qn) do if qn[i] > qn[bi] then bi = i end i = i + 1 end
+                create qt = net_forward(A.target, M.s2[j], false)
+                target = target + gamma * qt[bi]
+            end
+            create q, acts = net_forward(A.net, M.s[j], true)
+            create err = q[M.a[j]] - target
+            -- Huber loss gradient
+            create g = err
+            if g > 1 then g = 1 elseif g < -1 then g = -1 end
+            total = total + abs(err)
+            create gout = {}
+            create i = 1
+            while i <= len(q) do gout[i] = 0 i = i + 1 end
+            gout[M.a[j]] = g
+            net_backward(A.net, acts, gout, A.gW, A.gb)
+            k = k + 1
+        end
+        adam_step(A.net, A.gW, A.gb, A.opt, A.opts.lr, 1 / bs)
+        A.learn_steps = A.learn_steps + 1
+        return total / bs
+    end
+
+    --- train(opts): episodes = 300, show_every = 10 (draw one episode in every N; 0 = never),
+    ---   print_every = 10, stop_at = nil (stop when the average reward of the last 20 reaches it),
+    ---   on_episode = function(info) ... end
+    function A:train(t)
+        t = t or {}
+        create episodes = t.episodes or 300
+        create show_every = t.show_every
+        if show_every == nil then show_every = 10 end
+        create print_every = t.print_every or 10
+        create o = A.opts
+        create stalled_hint = false
+        create start_ep = A.episodes
+        create t0 = os.clock()
+        create stopped = nil
+        while A.episodes - start_ep < episodes do
+            if not A.env:running() then stopped = "window closed" break end
+            A.episodes = A.episodes + 1
+            create ep = A.episodes
+            create showing = show_every > 0 and (ep % show_every == 0)
+            create s = A.env:reset()
+            if len(s) != A.env.n_obs then
+                error(sformat("ai.rl: observe() gave %d numbers, but %d at the start; it must always give the same count",
+                    len(s), A.env.n_obs), 0)
+            end
+            create total = 0
+            create n = 0
+            while n < o.max_steps do
+                create a = A:choose(s, true)
+                create r, done = A.env:step(a)
+                create s2 = A.env:observe()
+                if len(s2) != A.env.n_obs then
+                    error(sformat("ai.rl: observe() gave %d numbers, expected %d", len(s2), A.env.n_obs), 0)
+                end
+                n = n + 1
+                -- running out of steps is not "game over": keep bootstrapping from s2
+                A:remember(s, a, r, s2, done)
+                A.steps = A.steps + 1
+                total = total + r
+                if A.steps >= o.learn_start and A.steps % o.learn_every == 0 then A:learn() end
+                if A.steps % o.target_every == 0 then net_assign(A.target, A.net) end
+                if showing then
+                    A.env:draw({ "episode":  ep, "step":  n, "reward":  total, "epsilon":  A:epsilon(), "training":  true  })
+                    if not A.env:running() then stopped = "window closed" break end
+                elseif n % 200 == 0 and not A.env:running() then
+                    stopped = "window closed" break
+                end
+                s = s2
+                if done then break end
+            end
+            A.history[len(A.history) + 1] = total
+            if total > A.best then A.best = total end
+            create avg = A:average(20)
+            create info = { "episode":  ep, "reward":  total, "average":  avg, "best":  A.best, "steps":  n, "epsilon":  A:epsilon() }
+            A.env:progress(info)
+            if type(t.on_episode) == "function" then t.on_episode(info) end
+            if print_every > 0 and ep % print_every == 0 then
+                print(sformat("[rl] episode %4d | reward %8.2f | avg20 %8.2f | best %8.2f | explore %3d%% | %.0fs",
+                    ep, total, avg, A.best, floor(A:epsilon() * 100 + 0.5), os.clock() - t0))
+            end
+            if not stalled_hint and len(A.history) >= 150 and A.steps > o.epsilon_steps then
+                if A:average(50) <= A:average_at(len(A.history) - 100, 50) + 1e-9 then
+                    stalled_hint = true
+                    print("[rl] hint: the reward has not improved for 100 episodes. Try a reward that grows a "
+                        +# "little for every bit of progress (not only at the finish), and keep observe() "
+                        +# "values around -1..1.")
+                end
+            end
+            if stopped then break end
+            if t.stop_at != nil and len(A.history) >= 20 and avg >= t.stop_at then
+                print(sformat("[rl] reached average %.2f >= %.2f, stopping", avg, t.stop_at))
+                break
+            end
+        end
+        if stopped then print("[rl] training stopped: " +# stopped) end
+        return A
+    end
+
+    function A:average(n)
+        return A:average_at(len(A.history), n)
+    end
+    function A:average_at(last, n)
+        create s, c = 0, 0
+        create i = last
+        while i >= 1 and c < n do s = s + A.history[i] c = c + 1 i = i - 1 end
+        if c == 0 then return 0 end
+        return s / c
+    end
+
+    --- play(opts): run the trained agent with draw(); episodes = 1 (0 = until the window closes)
+    function A:play(t)
+        t = t or {}
+        create episodes = t.episodes or 1
+        create e = 0
+        create last = 0
+        while (episodes == 0 or e < episodes) and A.env:running() do
+            e = e + 1
+            create s = A.env:reset()
+            create total, n = 0, 0
+            while n < (t.max_steps or A.opts.max_steps) do
+                create r, done = A.env:step(A:choose(s, false))
+                total = total + r
+                n = n + 1
+                A.env:draw({ "episode":  e, "step":  n, "reward":  total, "training":  false  })
+                if not A.env:running() then break end
+                s = A.env:observe()
+                if done then break end
+            end
+            last = total
+        end
+        return last
+    end
+
+    function A:save(path)
+        create f, err = io.open(path, "w")
+        if not f then error("ai.rl: cannot save to " +# path +# ": " +# tostring(err), 2) end
+        create parts = {}
+        create l = 1
+        while l <= len(sizes) do parts[l] = tostring(sizes[l]) l = l + 1 end
+        f:write("lanternl-rl 1\n")
+        f:write("sizes " +# table.concat(parts, " ") +# "\n")
+        f:write(sformat("progress %d %d\n", A.steps, A.episodes))
+        l = 1
+        while l <= A.net.L do
+            create vals = {}
+            create i = 1
+            while i <= len(A.net.W[l]) do vals[i] = sformat("%.9g", A.net.W[l][i]) i = i + 1 end
+            f:write("W " +# table.concat(vals, " ") +# "\n")
+            vals = {}
+            i = 1
+            while i <= len(A.net.b[l]) do vals[i] = sformat("%.9g", A.net.b[l][i]) i = i + 1 end
+            f:write("b " +# table.concat(vals, " ") +# "\n")
+            l = l + 1
+        end
+        f:close()
+        return true
+    end
+
+    return A
+end
+
+create function merge_opts(opts)
+    opts = opts or {}
+    create o = {}
+    repeat k, v in DEFAULTS do o[k] = v end
+    repeat k, v in opts do
+        if DEFAULTS[k] == nil and k != "hidden" and k != "seed" then
+            print(sformat("[rl] warning: unknown agent option '%s' is ignored", tostring(k)))
+        end
+        o[k] = v
+    end
+    if o.method != "dqn" then
+        error(sformat("ai.rl.agent: method '%s' is not available yet (use 'dqn')", tostring(o.method)), 3)
+    end
+    return o
+end
+
+create function hidden_sizes(env, h)
+    create sizes = { 1:  env.n_obs  }
+    if h == nil then h = [64, 64] end
+    create hs = to1(h, "hidden")
+    create i = 1
+    while i <= len(hs) do
+        if hs[i] < 1 or hs[i] != floor(hs[i]) then error("ai.rl.agent: 'hidden' must be whole numbers > 0", 3) end
+        sizes[len(sizes) + 1] = hs[i]
+        i = i + 1
+    end
+    sizes[len(sizes) + 1] = env.n_actions
+    return sizes
+end
+
+function RL.agent(env, opts)
+    if type(env) != "table" or env.n_actions == nil then
+        error("ai.rl.agent: first argument must come from ai.rl.env({...})", 2)
+    end
+    create o = merge_opts(opts)
+    return build_agent(env, o, hidden_sizes(env, o.hidden))
+end
+
+function RL.load(path, env, opts)
+    create f, err = io.open(path, "r")
+    if not f then error("ai.rl.load: cannot open " +# path +# ": " +# tostring(err), 2) end
+    create text = f:read("a")
+    f:close()
+    create lines = {}
+    create it = string.gmatch(text, "[^\n]+")
+    create ln = it()
+    while ln != nil do lines[len(lines) + 1] = ln ln = it() end
+    if lines[1] != "lanternl-rl 1" then error("ai.rl.load: " +# path +# " is not a saved rl agent", 2) end
+    create function nums(s, skip)
+        create out = {}
+        create w = string.gmatch(s, "%S+")
+        create tok = w()
+        create k = 0
+        while tok != nil do
+            k = k + 1
+            if k > skip then out[len(out) + 1] = tonumber(tok) end
+            tok = w()
+        end
+        return out
+    end
+    create sizes = nums(lines[2], 1)
+    if sizes[1] != env.n_obs or sizes[len(sizes)] != env.n_actions then
+        error(sformat("ai.rl.load: the saved agent sees %d numbers and has %d actions, this game has %d and %d",
+            sizes[1], sizes[len(sizes)], env.n_obs, env.n_actions), 2)
+    end
+    create o = merge_opts(opts)
+    create A = build_agent(env, o, sizes)
+    create pr = nums(lines[3], 1)
+    A.steps, A.episodes = pr[1] or 0, pr[2] or 0
+    create l = 1
+    create li = 4
+    while l <= A.net.L do
+        create w, b = nums(lines[li], 1), nums(lines[li + 1], 1)
+        if len(w) != len(A.net.W[l]) or len(b) != len(A.net.b[l]) then
+            error("ai.rl.load: " +# path +# " is damaged (layer " +# l +# ")", 2)
+        end
+        A.net.W[l], A.net.b[l] = w, b
+        li = li + 2
+        l = l + 1
+    end
+    A.target = net_copy(A.net)
+    return A
+end
+
+return RL
+
 ==== rope.luc 2637
 
 create RoPE = {}
@@ -12706,12 +13946,12 @@ function RoPE.new(config)
 
     self.head_dim = config.head_dim or config.dim
     if type(self.head_dim) != "number" or self.head_dim < 2 then
-        error("rope: need config.head_dim >= 2, got " .. tostring(self.head_dim), 2)
+        error("rope: need config.head_dim >= 2, got " +# tostring(self.head_dim), 2)
     end
     self.head_dim = floor(self.head_dim)
     self.base = config.base or DEFAULT_BASE
     if type(self.base) != "number" or self.base <= 1 then
-        error("rope: 'base' must be a number > 1, got " .. tostring(self.base), 2)
+        error("rope: 'base' must be a number > 1, got " +# tostring(self.base), 2)
     end
     self.pairs = floor(self.head_dim / 2)
 
@@ -12808,12 +14048,12 @@ create exp, log, sqrt, huge = math.exp, math.log, math.sqrt, math.huge
 create function wrap(x)
     if type(x) == "number" then return Value.new(x) end
     if type(x) == "table" and getmetatable(x) == Value then return x end
-    error("Value: expected a number or a Value, got " .. type(x), 3)
+    error("Value: expected a number or a Value, got " +# type(x), 3)
 end
 
 function Value.new(data, children, op)
     if type(data) != "number" then
-        error("Value.new: data must be a number, got " .. type(data), 2)
+        error("Value.new: data must be a number, got " +# type(data), 2)
     end
     create self = setmetatable({}, Value)
     self.data = data
@@ -12886,7 +14126,7 @@ Value.__pow = function(a, b)
         if a.data < 0 and b != math.floor(b) then
             error("Value.^: negative base with a fractional exponent is not real", 2)
         end
-        create out = Value.new(a.data ^ b, { 1:  a  }, "^" .. b)
+        create out = Value.new(a.data ^ b, { 1:  a  }, "^" +# b)
         out.backward_fn = function()
             a.grad = a.grad + (b * a.data ^ (b - 1)) * out.grad
         end
@@ -12928,7 +14168,7 @@ end
 
 function Value:log()
     if self.data <= 0 then
-        error("Value:log: log is undefined for " .. tostring(self.data), 2)
+        error("Value:log: log is undefined for " +# tostring(self.data), 2)
     end
     create d = self.data
     create out = Value.new(log(d), { 1:  self  }, "log")
@@ -12940,7 +14180,7 @@ end
 
 function Value:sqrt()
     if self.data < 0 then
-        error("Value:sqrt: sqrt is undefined for " .. tostring(self.data), 2)
+        error("Value:sqrt: sqrt is undefined for " +# tostring(self.data), 2)
     end
     create val = sqrt(self.data)
     create out = Value.new(val, { 1:  self  }, "sqrt")
@@ -13137,7 +14377,7 @@ end
 
 function Tensor.new(data_matrix, children, op, ctx)
     if type(data_matrix) != "table" or type(data_matrix.data) != "table" then
-        error("Tensor.new: expected a matrix, got " .. type(data_matrix), 2)
+        error("Tensor.new: expected a matrix, got " +# type(data_matrix), 2)
     end
     return out_node(data_matrix, children, op or "leaf", ctx)
 end
@@ -13175,7 +14415,7 @@ end
 function Tensor.from(t)
     t = matrix.to_table(t)   -- accept LUC lists too
     if type(t) != "table" then
-        error("Tensor.from: expected a table, got " .. type(t), 2)
+        error("Tensor.from: expected a table, got " +# type(t), 2)
     end
     if type(t[1]) != "table" then
         create n = len(t)
@@ -13339,7 +14579,7 @@ end
 
 function Tensor.scale(a, s)
     if type(s) != "number" then
-        error("Tensor.scale: scalar must be a number, got " .. type(s), 2)
+        error("Tensor.scale: scalar must be a number, got " +# type(s), 2)
     end
     return out_node(matrix.scale(a.data, s), { 1:  a  }, "scale", s)
 end
@@ -13714,7 +14954,7 @@ function Tensor.rope(a, cos_rows, sin_rows, npairs)
 
         create c, s = cos_rows[i], sin_rows[i]
         if c == nil or s == nil then
-            error("Tensor.rope: no cached angles for row " .. i, 2)
+            error("Tensor.rope: no cached angles for row " +# i, 2)
         end
         if len(c) < npairs or len(s) < npairs then
             error(sformat("Tensor.rope: row %d has %d angles but %d pairs are needed",
@@ -14706,7 +15946,7 @@ create function unescape(s)
                 out[len(out) + 1] = schar(b)
                 i = i + 4
             else
-                error("tokenizer: unknown escape '\\" .. nx .. "' in merge file", 2)
+                error("tokenizer: unknown escape '\\" +# nx +# "' in merge file", 2)
             end
         else
             out[len(out) + 1] = c
@@ -14806,7 +16046,7 @@ end
         create i = __fa + __j * __fs
 
         create m = self.merges[i]
-        add_token(m[1] .. m[2])
+        add_token(m[1] +# m[2])
         create ra = self.ranks[m[1]]
         if ra == nil then ra = {}; self.ranks[m[1]] = ra end
         if ra[m[2]] == nil then ra[m[2]] = i end
@@ -14874,13 +16114,13 @@ function tokenizer:_collect()
     elseif self.text_file then
         create f = io.open(self.text_file, "rb")
         if not f then
-            error("tokenizer: cannot open text_file '" .. tostring(self.text_file) .. "'", 3)
+            error("tokenizer: cannot open text_file '" +# tostring(self.text_file) +# "'", 3)
         end
         create carry = ""
         while true do
             create block = f:read(1024 * 256)
             if not block then break end
-            block = carry .. block
+            block = carry +# block
             create cut = len(block)
             while cut > 0 and not sfind(ssub(block, cut, cut), "%s") do
                 cut = cut - 1
@@ -14997,7 +16237,7 @@ end
         end
 
         create a, b = top.a, top.b
-        create merged = a .. b
+        create merged = a +# b
         self.merges[len(self.merges) + 1] = { 1:  a, 2:  b  }
 
         create wa = where[a]
@@ -15121,7 +16361,7 @@ end
         end
 end
         if best_i == nil then break end
-        create merged = toks[best_i] .. toks[best_i + 1]
+        create merged = toks[best_i] +# toks[best_i + 1]
         table.remove(toks, best_i + 1)
         toks[best_i] = merged
     end
@@ -15135,7 +16375,7 @@ function tokenizer:encode(text)
         error("tokenizer:encode: tokenizer has no vocabulary yet, call :train() or :load() first", 2)
     end
     if type(text) != "string" then
-        error("tokenizer:encode: expected a string, got " .. type(text), 2)
+        error("tokenizer:encode: expected a string, got " +# type(text), 2)
     end
     create result, n = {}, 0
     create chunks = pretokenize(text)
@@ -15159,8 +16399,8 @@ function tokenizer:encode(text)
 
             create id = vocab[toks[j]] or unk
             if id == nil then
-                error("tokenizer:encode: token " .. sformat("%q", toks[j])
-                    .. " is not in the vocabulary and there is no <unk>", 2)
+                error("tokenizer:encode: token " +# sformat("%q", toks[j])
+                    +# " is not in the vocabulary and there is no <unk>", 2)
             end
             n = n + 1
             result[n] = id
@@ -15205,7 +16445,7 @@ end
 function tokenizer:save(path)
     create f, err = io.open(path, "wb")
     if not f then
-        error("tokenizer:save: cannot write '" .. tostring(path) .. "': " .. tostring(err), 2)
+        error("tokenizer:save: cannot write '" +# tostring(path) +# "': " +# tostring(err), 2)
     end
     f:write(sformat("bpe\t%d\n", FORMAT_VERSION))
     f:write(sformat("specials\t%d\n", len(self.special_tokens)))
@@ -15229,14 +16469,14 @@ end
     end
 end
     f:close()
-    self:log("Saved tokenizer to " .. path)
+    self:log("Saved tokenizer to " +# path)
     return self
 end
 
 function tokenizer:load(path)
     create f, err = io.open(path, "rb")
     if not f then
-        error("tokenizer:load: cannot open '" .. tostring(path) .. "': " .. tostring(err), 2)
+        error("tokenizer:load: cannot open '" +# tostring(path) +# "': " +# tostring(err), 2)
     end
     create lines = {}
     do
@@ -15259,8 +16499,8 @@ function tokenizer:load(path)
     create header = next_line()
     create kind, version = (header or ""):match("^(%a+)\t(%d+)$")
     if kind != "bpe" then
-        error("tokenizer:load: '" .. path .. "' is not a versioned bpe file "
-            .. "(re-train and :save() to upgrade the old lossy format)", 2)
+        error("tokenizer:load: '" +# path +# "' is not a versioned bpe file "
+            +# "(re-train and :save() to upgrade the old lossy format)", 2)
     end
     version = tonumber(version)
     if version > FORMAT_VERSION then
@@ -15411,7 +16651,7 @@ end
 create function default_on_log(info)
     create bar_len = 20
     create filled = math.floor(info.progress * bar_len)
-    create bar = string.rep("#", filled) .. string.rep("-", bar_len - filled)
+    create bar = string.rep("#", filled) +# string.rep("-", bar_len - filled)
 
     create marker = info.is_best and " (best)" or ""
     print(string.format(
@@ -15441,8 +16681,8 @@ end
 function Train:run()
     assert(len(self.data) > 0, "train: no data set, use train:config{data = {...}}")
 
-    self:log("Model layers: " .. table.concat(self.layers, " -> "))
-    self:log("Total parameters: " .. len(self.params))
+    self:log("Model layers: " +# table.concat(self.layers, " -> "))
+    self:log("Total parameters: " +# len(self.params))
 
     do
     create __fa = (1)
@@ -15516,7 +16756,7 @@ end
     repeat 1, len(__L) as __i do
         create _ = __i + 1
         create v = __at(__L, __i + 1)
- io.write(v .. " ") end
+ io.write(v +# " ") end
 end
         io.write("-> Output: ")
         do
@@ -15539,9 +16779,9 @@ setmetatable(Train, { "__call":  function(_, ...) return Train.new(...) end
 -- Optimizer state not kept; reset lr via :config
 function Train:save(path)
     create f, ferr = io.open(path, "w")
-    if f == nil then error("train:save: cannot open '" .. path .. "'", 2) end
+    if f == nil then error("train:save: cannot open '" +# path +# "'", 2) end
     f:write("# luc-train-v1\n")
-    f:write("layers: " .. table.concat(self.layers, ",") .. "\n")
+    f:write("layers: " +# table.concat(self.layers, ",") +# "\n")
     f:write("params:\n")
     do
     create __L = (self.params)
@@ -15556,7 +16796,7 @@ end
 
 function Train.load(path)
     create f, ferr = io.open(path, "r")
-    if f == nil then error("train:load: cannot open '" .. path .. "'", 2) end
+    if f == nil then error("train:load: cannot open '" +# path +# "'", 2) end
     if f:read("*l") != "# luc-train-v1" then
         f:close()
         error("train:load: bad model file (need luc-train-v1)", 2)
@@ -16173,7 +17413,7 @@ function Transformer:step(id, state)
         error(sformat("Transformer:step: context is full (%d tokens)", self.max_seq), 2)
     end
     if type(id) != "number" or id < 1 or id > self.vocab then
-        error("Transformer:step: token id out of range: " .. tostring(id), 2)
+        error("Transformer:step: token id out of range: " +# tostring(id), 2)
     end
 
     create B = state.buf

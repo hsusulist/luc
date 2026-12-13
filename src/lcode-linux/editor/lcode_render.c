@@ -33,8 +33,8 @@ static void ed_cmd_hint_draw(Editor *e,int W,int H){
         int idx=first+i;
         if(row<1) continue;
         printf("\x1b[%d;1H",row);
-        if(idx==e->cmdh_sel) printf("\x1b[48;2;0;120;215m\x1b[97m");
-        else printf("\x1b[48;2;28;28;28m\x1b[97m");
+        if(idx==e->cmdh_sel) printf("%s",EC_X[XI_ACC]);
+        else printf("%s%s",EC_X[XI_POP],TH_TCUR);
         printf(" \xe2\x97\x8f :%s",items[idx]);
         { int used=(int)strlen(items[idx])+5,k;
           for(k=used;k<26;k++) fputc(' ',stdout); }
@@ -151,6 +151,7 @@ static void ed_log(Editor *e,const char *fmt,...){    char b[240]; va_list ap;
 static void ed_popup_draw(Editor *e,int W,int H);
 static void ed_plug_draw(Editor *e,int W,int H);
 static void ed_set_draw(Editor *e,int W,int H);
+static void ed_git_draw(Editor *e,int W,int H);
 static void ed_set_click(Editor *e,int x,int y,int W,int H);
 static int ed_set_nrows(Editor *e,int tab);
 static int ed_ex_item_draw(Editor *e,size_t ei,int cwmax);
@@ -168,43 +169,113 @@ static void ed_draw_modal(Editor *e){
     else if(e->naming) ed_nam_draw(e,W,H);
     else if(e->show_plugins) ed_plug_draw(e,W,H);
     else if(e->show_settings) ed_set_draw(e,W,H);
+    else if(e->show_git) ed_git_draw(e,W,H);
     if(sync) printf("\x1b[?2026l");
     fflush(stdout);
 }
 static void ed_menu_open(Editor *e,int kind,int ax,int ay,const char *dir);
 static void ed_naming_start(Editor *e,int mode);
 
-static void ed_tabs_collect(Editor *e){
+/* Is this path open (current buffer or parked)? */
+static int ed_tab_is_open(Editor *e,const char *p){
     size_t i;
+    if(!p[0]) return 0;
+    if(e->path[0]&&!strcmp(e->path,p)) return 1;
+    for(i=0;i<e->nstash;i++) if(!strcmp(e->stash[i].path,p)) return 1;
+    return 0;
+}
+static void ed_tab_seq_add(Editor *e,const char *p){
+    int k;
+    if(!p[0]) return;
+    for(k=0;k<e->tab_seqn;k++) if(!strcmp(e->tab_seq[k],p)) return;
+    if(e->tab_seqn<64) snprintf(e->tab_seq[e->tab_seqn++],sizeof e->tab_seq[0],"%s",p);
+}
+/* Tabs in the order files were opened: a click never moves a tab */
+static void ed_tabs_collect(Editor *e){
+    size_t i; int k, w=0;
+    for(k=0;k<e->tab_seqn;k++)       /* drop closed files, keep the rest in order */
+        if(ed_tab_is_open(e,e->tab_seq[k])){
+            if(w!=k) memcpy(e->tab_seq[w],e->tab_seq[k],sizeof e->tab_seq[0]);
+            w++;
+        }
+    e->tab_seqn=w;
+    ed_tab_seq_add(e,e->path);
+    for(i=0;i<e->nstash;i++) ed_tab_seq_add(e,e->stash[i].path);
     e->tab_n=0;
-    if(e->path[0]){
-        snprintf(e->tab_path[e->tab_n++],sizeof e->tab_path[0],"%s",e->path);
-    }
-    for(i=0;i<e->nstash&&e->tab_n<64;i++){
-        size_t k; int duplicate=0;
-        for(k=0;k<(size_t)e->tab_n;k++)
-            if(!strcmp(e->tab_path[k],e->stash[i].path)){ duplicate=1; break; }
-        if(!duplicate)
-            snprintf(e->tab_path[e->tab_n++],sizeof e->tab_path[0],"%s",e->stash[i].path);
+    for(k=0;k<e->tab_seqn;k++){
+        snprintf(e->tab_path[e->tab_n],sizeof e->tab_path[0],"%s",e->tab_seq[k]);
+        e->tab_x0[e->tab_n]=e->tab_x1[e->tab_n]=e->tab_xc[e->tab_n]=-1;
+        e->tab_n++;
     }
 }
 static void ed_tab_cycle(Editor *e,int dir){
-    int next;
+    int k, cur=-1, next;
     ed_tabs_collect(e);
     if(e->tab_n<2) return;
-    if(!e->path[0]) next=dir<0?(int)e->tab_n-1:0;
-    else next=dir<0?(int)e->tab_n-1:1;
-    if(next>=0&&next<e->tab_n) ed_open_path(e,e->tab_path[next]);
+    for(k=0;k<e->tab_n;k++) if(!strcmp(e->tab_path[k],e->path)){ cur=k; break; }
+    if(cur<0) next=dir<0?e->tab_n-1:0;
+    else next=(cur+dir+e->tab_n)%e->tab_n;
+    ed_open_path(e,e->tab_path[next]);
+}
+/* Close a tab (the buffer only; the file on disk stays). Unsaved tabs
+   need a second click on x, which drops their changes. */
+static void ed_tab_close(Editor *e,const char *path){
+    char p[1024]; size_t i;
+    snprintf(p,sizeof p,"%s",path);
+    if(ed_path_dirty(e,p)&&strcmp(e->tab_close_arm,p)){
+        snprintf(e->tab_close_arm,sizeof e->tab_close_arm,"%s",p);
+        snprintf(e->status,sizeof e->status,"unsaved changes: Ctrl-S to save, or click x again to close without saving");
+        return;
+    }
+    e->tab_close_arm[0]=0;
+    if(e->path[0]&&!strcmp(e->path,p)){
+        /* Closing the open file: show the tab next to it, else an empty buffer */
+        int k, at=-1; char next[1024]; next[0]=0;
+        ed_tabs_collect(e);
+        for(k=0;k<e->tab_n;k++) if(!strcmp(e->tab_path[k],p)){ at=k; break; }
+        if(at>=0&&at+1<e->tab_n) snprintf(next,sizeof next,"%s",e->tab_path[at+1]);
+        else if(at>0) snprintf(next,sizeof next,"%s",e->tab_path[at-1]);
+        for(i=0;i<e->n;i++) free(e->ln[i].b);
+        free(e->ln); free(e->saved);
+        e->ln=NULL; e->n=e->cap=0; e->saved=NULL; e->saved_len=0;
+        e->path[0]=0; e->dirty=0; e->is_binary=0;
+        e->cx=e->cy=e->top=e->dleft=0;
+        if(next[0]) ed_open_path(e,next);   /* empty buffer is not parked */
+        else {
+            ed_undo_clear(e);
+            e->sug_on=0; e->find_on=0; e->find_bar=0; e->find_n=0; e->diag_n=0; e->diag_sel=-1;
+            ed_ins_line(e,0); ed_saved_set(e);
+        }
+    } else {
+        for(i=0;i<e->nstash;i++) if(!strcmp(e->stash[i].path,p)){
+            size_t k;
+            for(k=0;k<e->stash[i].n;k++) free(e->stash[i].ln[k].b);
+            free(e->stash[i].ln); free(e->stash[i].saved);
+            memmove(&e->stash[i],&e->stash[i+1],(e->nstash-i-1)*sizeof(EdStash));
+            e->nstash--;
+            break;
+        }
+    }
+    e->recovery_pending=1;
+    if(!e->status[0]||!strncmp(e->status,"unsaved changes",15)) e->status[0]=0;
 }
 static void ed_tab_click(Editor *e,int x){
     int i;
     for(i=0;i<e->tab_n;i++)
-        if(x>=e->tab_x0[i]&&x<e->tab_x1[i]){
+        if(e->tab_x0[i]>=0&&x>=e->tab_x0[i]&&x<e->tab_x1[i]){
             char path[1024];
             snprintf(path,sizeof path,"%s",e->tab_path[i]);
+            if(e->tab_xc[i]>=0&&x>=e->tab_xc[i]-1&&x<=e->tab_xc[i]){ ed_tab_close(e,path); return; }
+            e->tab_close_arm[0]=0;
             if(strcmp(path,e->path)) ed_open_path(e,path);
             return;
         }
+}
+/* Mouse wheel over the tab strip: down/right moves right, up/left moves left */
+static void ed_tab_wheel(Editor *e,int dir){
+    e->tab_first+=dir;
+    if(e->tab_first>e->tab_n-1) e->tab_first=e->tab_n-1;
+    if(e->tab_first<0) e->tab_first=0;
 }
 
 /* One explorer row: indent, arrow, icon slot, name. When the row is the
@@ -224,19 +295,22 @@ static int ed_ex_item_draw(Editor *e,size_t ei,int cwmax){
         if(!ndi) ndi=&DEVICON_DEF;
     }
     sel=(e->focus==1&&e->exsel_ok&&ei==e->exsel)||namrow;
-    if(sel) printf("\x1b[48;2;0;120;215m\x1b[97m");
+    if(sel) printf("%s",EC_X[XI_ACC]);
     else {
         col=isd||e->icons_nerd
                     ? ((ed_dir_dirty(e,e->ex[ei].full)||
                         (!isd&&ed_path_dirty(e,e->ex[ei].full)))?33:0)
                     : (ed_path_dirty(e,e->ex[ei].full)?33:ed_ex_color(nm,isd));
-        if(col) printf("\x1b[%dm",col);
+        printf("%s",ed_ex_col_seq(col));
     }
     if(e->opt_guides){
-        for(i=1;i<dep&&cw<cwmax-6;i++){ fputs("\x1b[90m\xe2\x94\x82\x1b[0m ",stdout); cw+=2; }
+        for(i=1;i<dep&&cw<cwmax-6;i++){
+            /* guide line; restore the row background (a bare reset would drop to the terminal's) */
+            printf("%s\xe2\x94\x82%s ",TH_TDIM,sel?EC_X[XI_ACC]:EC_EXBG);
+            cw+=2; }
         if(cw<cwmax-6){ fputc(' ',stdout); fputc(' ',stdout); cw+=2; }
-        if(sel) printf("\x1b[48;2;0;120;215m\x1b[97m");
-        else if(col) printf("\x1b[%dm",col);
+        if(sel) printf("%s",EC_X[XI_ACC]);
+        else printf("%s",ed_ex_col_seq(col));
     } else {
         for(i=0;i<dep*2&&cw<cwmax-6;i++){ fputc(' ',stdout); cw++; }
     }
@@ -248,9 +322,9 @@ static int ed_ex_item_draw(Editor *e,size_t ei,int cwmax){
         if(!sel) printf("\x1b[38;2;%u;%u;%um",
             (ndi->rgb>>16)&255,(ndi->rgb>>8)&255,ndi->rgb&255);
         fwrite(ib,1,(size_t)m,stdout);
-        printf("\x1b[0m");
-        if(sel) printf("\x1b[48;2;0;120;215m\x1b[97m");
-        else if(col) printf("\x1b[%dm",col);
+        printf("%s",sel?EC_X[XI_ACC]:EC_EXBG);
+        if(sel) printf("%s",EC_X[XI_ACC]);
+        else printf("%s",ed_ex_col_seq(col));
         cw+=1; }
     else { fputc(' ',stdout); fputc(' ',stdout); cw+=2; }
     fputc(' ',stdout); cw++;
@@ -304,7 +378,8 @@ static void ed_draw(Editor *e){
         H=bi.srWindow.Bottom-bi.srWindow.Top+1;
         sync=1;   /* real console: wrap the frame so it paints atomically */
     }
-    if(H<6) H=6; if(W<40) W=40;
+    if(H<6) H=6;
+    if(W<40) W=40;
     /* Keep both panes usable at any console size */
     if(e->exw<ED_EXW_MIN) e->exw=ED_EXW_MIN;
     { int maxex=W-24; if(maxex<ED_EXW_MIN) maxex=ED_EXW_MIN;
@@ -333,7 +408,9 @@ static void ed_draw(Editor *e){
         if(e->cy>=e->top+(size_t)CROWS) e->top=e->cy-(CROWS-1);
     }
     if(e->exn>0 && e->exsel>=e->exn) e->exsel=e->exn-1;
-    if(e->exsel_ok&&e->exn>0){
+    if(e->exsel!=e->ex_seen_sel) e->ex_detached=0;   /* selection moved: follow it again */
+    e->ex_seen_sel=e->exsel;
+    if(e->exsel_ok&&e->exn>0&&!e->ex_detached){
         size_t erows=(size_t)(CROWS>2?CROWS-2:1);
         if(e->exsel<e->extop) e->extop=e->exsel;
         if(e->exsel>=e->extop+erows) e->extop=e->exsel-(erows-1);
@@ -357,31 +434,56 @@ static void ed_draw(Editor *e){
       if(sync) printf("\x1b[?2026h");
       printf("\x1b[H");
       {
-        int ti, tx=0;
+        int ti, tx=0, tw[64], lim=W-2, cur=-1, more=0;
+        char lab[64][28];
         ed_tabs_collect(e);
-        printf("%s",EC_TOPBG);
-        for(ti=0;ti<e->tab_n&&tx<W-2;ti++){
+        for(ti=0;ti<e->tab_n;ti++){
             const char *b1=strrchr(e->tab_path[ti],'/'), *b2=strrchr(e->tab_path[ti],'\\');
-            const char *b=b1; char label[28]; int width, start;
+            const char *b=b1; char *label=lab[ti];
             if(b2&&(!b||b2>b)) b=b2;
-            snprintf(label,sizeof label,"%s%s",e->tab_path[ti][0]?(b?b+1:e->tab_path[ti]):"untitled",
+            snprintf(label,sizeof lab[0],"%s%s",e->tab_path[ti][0]?(b?b+1:e->tab_path[ti]):"untitled",
                 ed_path_dirty(e,e->tab_path[ti])?" *":"");
-            width=(int)strlen(label)+2;
-            if(width>24){ label[20]=0; strcat(label,"..."); width=(int)strlen(label)+2; }
-            if(tx+width>W-2) break;
-            start=tx;
-            e->tab_x0[ti]=start; e->tab_x1[ti]=start+width;
-            if(!strcmp(e->tab_path[ti],e->path)) printf("\x1b[48;2;45;45;45m\x1b[97m");
-            else printf("\x1b[48;2;22;22;22m%s",TH_TDIM);
-            printf(" %s ",label);
-            tx+=width;
+            if(strlen(label)>22){ label[19]=0; strcat(label,"..."); }
+            tw[ti]=(int)strlen(label)+4;          /* " name x " */
+            if(!strcmp(e->tab_path[ti],e->path)) cur=ti;
         }
-        e->tab_n=ti;
-        if(e->tab_n<64&&e->tab_n==0){
-            e->tab_x0[0]=0; e->tab_x1[0]=8; e->tab_n=1;
-            printf("\x1b[48;2;45;45;45m\x1b[97m lcode ");
+        /* A newly opened/switched file scrolls into view once; the wheel rules after that */
+        if(cur>=0&&strcmp(e->tab_seen,e->path)){
+            int span=0;
+            if(cur<e->tab_first) e->tab_first=cur;
+            for(ti=e->tab_first;ti<=cur;ti++) span+=tw[ti];
+            while(e->tab_first<cur&&span>lim-2){ span-=tw[e->tab_first]; e->tab_first++; }
         }
-        printf("\x1b[K\x1b[0m\n");
+        snprintf(e->tab_seen,sizeof e->tab_seen,"%s",e->path);
+        if(e->tab_first>e->tab_n-1) e->tab_first=e->tab_n-1;
+        if(e->tab_first<0) e->tab_first=0;
+        { int span=0;   /* no empty space on the right while tabs hide on the left */
+          for(ti=e->tab_first;ti<e->tab_n;ti++) span+=tw[ti];
+          while(e->tab_first>0&&span+tw[e->tab_first-1]<=lim-2){ e->tab_first--; span+=tw[e->tab_first]; } }
+        printf("%s",EC_TOPBG);
+        if(e->tab_first>0){ printf("%s\xe2\x80\xb9",TH_TDIM); tx=1; }   /* tabs hidden on the left */
+        for(ti=e->tab_first;ti<e->tab_n;ti++){
+            int iscur=ti==cur;
+            if(tx+tw[ti]>lim-1){ more=1; break; }
+            e->tab_x0[ti]=tx; e->tab_x1[ti]=tx+tw[ti];
+            e->tab_xc[ti]=tx+tw[ti]-2;
+            if(iscur) printf("%s%s",EC_X[XI_PAN],TH_TCUR);
+            else printf("%s%s",EC_TOPBG,TH_TDIM);
+            printf(" %s ",lab[ti]);
+            /* close button: x; red-ish when a click would drop unsaved changes */
+            if(e->tab_close_arm[0]&&!strcmp(e->tab_close_arm,e->tab_path[ti])) printf("\x1b[91m");
+            else printf("%s",TH_TDIM);
+            printf("\xc3\x97 ");
+            tx+=tw[ti];
+        }
+        if(more){ printf("%s%s",EC_TOPBG,TH_TDIM);
+            for(;tx<lim;tx++) fputc(' ',stdout);
+            printf("\xe2\x80\xba"); }               /* more tabs on the right */
+        if(e->tab_n==0){
+            e->tab_x0[0]=0; e->tab_x1[0]=8; e->tab_xc[0]=-1; e->tab_path[0][0]=0; e->tab_n=1;
+            printf("%s%s lcode ",EC_X[XI_PAN],TH_TCUR);
+        }
+        printf("%s\x1b[K\x1b[0m\n",EC_TOPBG);
       }
       /* Syntax colors are part of the luc plugin. */
       { int lang=L_NONE;
@@ -397,7 +499,7 @@ static void ed_draw(Editor *e){
             ed_scan_state(e->ln[pre].b,e->ln[pre].len,&pcm,&pst,lang); }
         for(r=0;r<CROWS;r++){
           size_t li=e->top+r;
-          printf("\x1b[%d;1H\x1b[K",r+2);
+          printf("\x1b[%d;1H%s\x1b[K",r+2,EC_CODEBG);
           /* Code pane (anchored independently so the sidebar can sit on either side) */
           printf("\x1b[%d;%dH",r+2,codex+1);
           ed_find_hl_begin(e,li);
@@ -407,11 +509,12 @@ static void ed_draw(Editor *e){
               size_t dd=0;
               int iscur=(li==e->cy && e->focus==0);
               int dmark=ed_diag_has(e,li);
-              printf(ed_hl_findbg?EC_SELBG:(iscur?EC_LINEBG:EC_CODEBG));
+              fputs(ed_hl_findbg?EC_SELBG:(iscur?EC_LINEBG:EC_CODEBG),stdout);
               if(dmark) printf("\x1b[91m%*d  ! \x1b[0m",digits,(int)li+1);
               else if(iscur||ed_hl_findbg) printf("%s%*d    ",TH_TCUR,digits,(int)li+1);
               else printf("%s%*d    ",TH_TDIM,digits,(int)li+1);
-              printf(ed_hl_findbg?EC_SELBG:(iscur?EC_LINEBG:EC_CODEBG));
+              fputs(ed_hl_findbg?EC_SELBG:(iscur?EC_LINEBG:EC_CODEBG),stdout);
+              printf("%s",EC_X[XI_TXT]);   /* plain code text: theme color, not the terminal's */
               while(kk<LL&&dd<e->dleft){ int w0=ed_chw((unsigned char)lb[kk],col); dd+=(size_t)w0; col+=w0; kk++; }
               while(kk<LL&&ed_is_cont((unsigned char)lb[kk])) kk++;
               ed_hl_bg=iscur?2:1;
@@ -429,7 +532,7 @@ static void ed_draw(Editor *e){
                            has_sel,sel_s,sel_e); }
               ed_hl_bg=0;
               ed_scan_state(lb,LL,&pcm,&pst,lang);
-              printf(ed_hl_findbg?EC_SELBG:(iscur?EC_LINEBG:EC_CODEBG));
+              fputs(ed_hl_findbg?EC_SELBG:(iscur?EC_LINEBG:EC_CODEBG),stdout);
               printf("\x1b[K\x1b[0m");
           } else { printf("%s\x1b[K\x1b[0m",EC_CODEBG); }
           { int thumb_start=0,thumb_len=0;
@@ -443,7 +546,8 @@ static void ed_draw(Editor *e){
               printf("\x1b[%d;%dH%s",r+2,exx+1,EC_EXBG);
               if(r==0){
                   int tw=(int)strlen(e->ex_title), kk;
-                  if(tw>exvw-4) tw=exvw-4; if(tw<0) tw=0;
+                  if(tw>exvw-4) tw=exvw-4;
+                  if(tw<0) tw=0;
                   printf("%s%.*s",TH_TDIM,tw,e->ex_title);
                   for(kk=tw;kk<exvw-4;kk++) fputc(' ',stdout);
                   if(exvw>=4) printf("... ");
@@ -451,6 +555,7 @@ static void ed_draw(Editor *e){
                   printf("\x1b[0m");
               } else if(r==1){
                   const char *dd=e->exdir, *bb=dd;
+                  printf("%s",EC_X[XI_TXT]);
                   { const char *p=dd; while(*p){ if(*p=='\\'||*p=='/') bb=p+1; p++; } }
                   if(!*bb) bb=dd;
                   printf(e->root_shut?"\xe2\x96\xb8":"\xe2\x96\xbe");
@@ -471,8 +576,8 @@ static void ed_draw(Editor *e){
                       printf("\x1b[0m");
                   }
               }
-              /* One-column divider: drag it to resize the bar */
-              printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",r+2,divx+1,EC_EXBG,TH_TDIM);
+              /* One-column divider (a darker strip, no line glyph): drag it to resize the bar */
+              printf("\x1b[%d;%dH%s \x1b[0m",r+2,divx+1,EC_DIVBG);   /* solid strip, no line */
           }
       }
       /* Status snapshot: every message also lands in the terminal panel */
@@ -483,7 +588,7 @@ static void ed_draw(Editor *e){
       /* Terminal panel: title, tail of the log, command input */
       if(ph>0){
         ptop=H-ph;
-        printf("\x1b[%d;1H\x1b[K%s",ptop+1,EC_TOPBG);
+        printf("\x1b[%d;1H%s\x1b[K",ptop+1,EC_TOPBG);
         { int ptw=(int)strlen(e->panel_title); if(ptw>W-2) ptw=W-2;
           printf("%s %.*s",TH_TCUR,ptw,e->panel_title); }
         { int used=1+(int)strlen(e->panel_title); if(used>W-2) used=W-2;
@@ -500,7 +605,7 @@ static void ed_draw(Editor *e){
           if(e->log_scroll<0) e->log_scroll=0; }
         for(r=0;r<outn;r++){
             int idx=e->logn-outn-e->log_scroll+r;
-            printf("\x1b[%d;1H\x1b[K%s",ptop+2+r,EC_LOGBG);
+            printf("\x1b[%d;1H%s\x1b[K",ptop+2+r,EC_LOGBG);
             if(idx<0){
                 if(r==0) printf("%s%s output, shell messages, and status appear here",TH_TDIM,e->panel_title);
             } else if(idx==e->logn-1) printf("%s%.*s",TH_TCUR,W-2,e->logs[idx]);
@@ -513,7 +618,7 @@ static void ed_draw(Editor *e){
           while(*bb){ if(*bb=='\\'||*bb=='/') dd=bb+1; bb++; }
           if(!*dd) dd=e->exdir;
           snprintf(pr,sizeof pr,"%.*s>",(int)sizeof pr-2,dd);
-          printf("\x1b[%d;1H\x1b[K",H);
+          printf("\x1b[%d;1H%s\x1b[K",H,EC_TOPBG);
           printf("%s%s%s ",EC_TOPBG,TH_TCUR,pr);
           pc=(int)strlen(pr)+1;
           if(e->shlen) fwrite(e->shbuf,1,e->shlen,stdout);
@@ -534,21 +639,26 @@ static void ed_draw(Editor *e){
       else if(e->naming) ed_nam_draw(e,W,H);
       if(e->show_plugins) ed_plug_draw(e,W,H);
       if(e->show_settings) ed_set_draw(e,W,H);
+      if(e->show_git) ed_git_draw(e,W,H);
       if(e->fnd_on) ed_fnd_draw(e,W,H);
       if(e->pf_on) ed_pfind_draw(e,W,H);
-      if(!e->fnd_on&&!e->pf_on&&!e->show_settings&&!e->show_plugins&&!e->menu)
+      if(!e->fnd_on&&!e->pf_on&&!e->show_settings&&!e->show_git&&!e->show_plugins&&!e->menu)
           ed_cmd_hint_draw(e,W,H);
       /* Cursor hidden with no file or open menu */
       { size_t dc2=ed_dcol(e);
         if(e->menu||e->show_plugins||e->show_settings) { /* hidden */ }
+        else if(e->show_git){ /* the git modal positions its own caret */ }
         else if(e->fnd_on){ /* the find panel positions its own caret */ }
         else if(e->find_bar){ if(e->find_cx>0) printf("\x1b[%d;%dH\x1b[?25h",e->find_cy,e->find_cx); }
         else if(e->pf_on) { /* pfind draw positions the caret */ }
         else if(e->naming) { /* positioned by ed_nam_draw */ }
         else if(e->focus==2&&ph>0)
             printf("\x1b[%d;%dH\x1b[?25h",H,(int)(e->sh_promptw+e->shcur+1));
-        else if(e->focus==1&&e->exsel_ok&&exvw>0)
-            printf("\x1b[%d;%dH\x1b[?25h",(int)(e->exsel-e->extop+4),exx+2);
+        else if(e->focus==1&&e->exsel_ok&&exvw>0){
+            /* caret only while the selected row is on screen (the wheel may have scrolled it away) */
+            if(e->exsel>=e->extop&&e->exsel<e->extop+(size_t)(CROWS>2?CROWS-2:1))
+                printf("\x1b[%d;%dH\x1b[?25h",(int)(e->exsel-e->extop+4),exx+2);
+            else printf("\x1b[?25l"); }
         else if(e->path[0]&&e->cy>=e->top&&e->cy<e->top+(size_t)CROWS)
             printf("\x1b[%d;%dH\x1b[?25h",(int)(e->cy-e->top+2),(int)(codex+e->numw+dc2-e->dleft+1)); }
       if(sync) printf("\x1b[?2026l");
@@ -574,7 +684,7 @@ static void ex_refresh(Editor *e){
     WIN32_FIND_DATAA fd;
     HANDLE fh;
     ex_free(e);
-    snprintf(pat,sizeof pat,"%s\\*",e->exdir[0]?e->exdir:".");
+    snprintf(pat,sizeof pat,"%s/*",e->exdir[0]?e->exdir:".");
     fh=FindFirstFileA(pat,&fd);
     if(fh==INVALID_HANDLE_VALUE){ e->exsel=0; e->extop=0; e->exsel_ok=0; return; }
     do{
@@ -583,7 +693,7 @@ static void ex_refresh(Editor *e){
             e->ex=(ExItem*)lrealloc(e->ex,sizeof(ExItem)*e->excap); }
         e->ex[e->exn].name=(char*)lmalloc(strlen(fd.cFileName)+1);
         memcpy(e->ex[e->exn].name,fd.cFileName,strlen(fd.cFileName)+1);
-        { char fb[1088]; snprintf(fb,sizeof fb,"%s\\%s",e->exdir[0]?e->exdir:".",fd.cFileName);
+        { char fb[1088]; snprintf(fb,sizeof fb,"%s/%s",e->exdir[0]?e->exdir:".",fd.cFileName);
           e->ex[e->exn].full=(char*)lmalloc(strlen(fb)+1); memcpy(e->ex[e->exn].full,fb,strlen(fb)+1); }
         e->ex[e->exn].isdir=(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
         /* Top-level entries sit inside the root header (VSCode-style), so depth starts at 1. */
@@ -632,7 +742,7 @@ static void ex_join(Editor *e,const char *name){
     } else {
         size_t n=strlen(e->exdir);
         if(n+1+strlen(name)+1>=sizeof e->exdir) return;
-        if(n>0 && e->exdir[n-1]!='\\' && e->exdir[n-1]!='/') e->exdir[n++]='\\';
+        if(n>0 && e->exdir[n-1]!='\\' && e->exdir[n-1]!='/') e->exdir[n++]='/';
         memcpy(e->exdir+n,name,strlen(name)+1);
     }
     e->exsel=0; e->extop=0; e->exsel_ok=0;
@@ -643,7 +753,7 @@ static void ex_full(Editor *e,const char *name,char *out,size_t cap){
     size_t n=strlen(e->exdir);
     if(n+1+strlen(name)+1>cap){ out[0]=0; return; }
     memcpy(out,e->exdir,n);
-    if(n>0 && out[n-1]!='\\' && out[n-1]!='/') out[n++]='\\';
+    if(n>0 && out[n-1]!='\\' && out[n-1]!='/') out[n++]='/';
     memcpy(out+n,name,strlen(name)+1);
 }
 
@@ -655,7 +765,7 @@ static void ex_expand(Editor *e,size_t idx){
     ExItem *tmp=NULL; size_t tcap=0, tn=0, i;
     int truncated=0;
     if(idx>=e->exn || !e->ex[idx].isdir || e->ex[idx].expanded) return;
-    snprintf(pat,sizeof pat,"%s\\*",e->ex[idx].full);
+    snprintf(pat,sizeof pat,"%s/*",e->ex[idx].full);
     fh=FindFirstFileA(pat,&fd);
     if(fh==INVALID_HANDLE_VALUE) return;
     do{
@@ -664,7 +774,7 @@ static void ex_expand(Editor *e,size_t idx){
         if(tn==tcap){ tcap=tcap?tcap*2:64; tmp=(ExItem*)lrealloc(tmp,sizeof(ExItem)*tcap); }
         tmp[tn].name=(char*)lmalloc(strlen(fd.cFileName)+1);
         memcpy(tmp[tn].name,fd.cFileName,strlen(fd.cFileName)+1);
-        { char fb[1120]; snprintf(fb,sizeof fb,"%s\\%s",e->ex[idx].full,fd.cFileName);
+        { char fb[1120]; snprintf(fb,sizeof fb,"%s/%s",e->ex[idx].full,fd.cFileName);
           tmp[tn].full=(char*)lmalloc(strlen(fb)+1); memcpy(tmp[tn].full,fb,strlen(fb)+1); }
         tmp[tn].isdir=(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
         tmp[tn].depth=e->ex[idx].depth+1;
@@ -672,6 +782,7 @@ static void ex_expand(Editor *e,size_t idx){
         tn++;
     }while(FindNextFileA(fh,&fd));
     FindClose(fh);
+    if(tn==0){ free(tmp); e->ex[idx].expanded=1; e->root_shut=0; return; }   /* empty folder */
     qsort(tmp,tn,sizeof(ExItem),ex_cmp);
     if(e->exn+tn>ED_EX_MAX){
         for(i=0;i<tn;i++){ free(tmp[i].name); free(tmp[i].full); }

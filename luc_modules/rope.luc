@@ -13,12 +13,12 @@ function RoPE.new(config)
 
     self.head_dim = config.head_dim or config.dim
     if type(self.head_dim) != "number" or self.head_dim < 2 then
-        error("rope: need config.head_dim >= 2, got " .. tostring(self.head_dim), 2)
+        error("rope: need config.head_dim >= 2, got " +# tostring(self.head_dim), 2)
     end
     self.head_dim = floor(self.head_dim)
     self.base = config.base or DEFAULT_BASE
     if type(self.base) != "number" or self.base <= 1 then
-        error("rope: 'base' must be a number > 1, got " .. tostring(self.base), 2)
+        error("rope: 'base' must be a number > 1, got " +# tostring(self.base), 2)
     end
     self.pairs = floor(self.head_dim / 2)
 

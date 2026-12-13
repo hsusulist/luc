@@ -36,7 +36,9 @@ create modules = { 1:
     { 1: "GPU", 2:  "gpu" }, 19: 
     { 1: "BLAS", 2:  "blas" }, 20: 
     { 1: "LucTL", 2:  "luctl_adapter" }, 21: 
-    { 1: "GPUTransformer", 2:  "gpu_transformer" } -- GPU model
+    { 1: "GPUTransformer", 2:  "gpu_transformer" }, 22:  -- GPU model
+    { 1: "MultiGPU", 2:  "multigpu" }, 23:  -- several GPUs: LMTrain{ gpus = 2 }
+    { 1: "RL", 2:  "rl" } -- reinforcement learning: ai.rl.env / ai.rl.agent
  }
 
 do
@@ -53,7 +55,7 @@ do
     else
         -- Optional modules fail silently
         -- Disabled warning for missing/broken file
-        -- print("[LanternL] Warning: Failed to load module '" .. file_name .. "'")
+        -- print("[LanternL] Warning: Failed to load module '" +# file_name +# "'")
     end
 end
 end
@@ -108,16 +110,16 @@ function ai.use(dev)
     dev = string.lower(tostring(dev or "cpu"))
     if dev == "cuda" then dev = "gpu" end
     if dev != "cpu" and dev != "gpu" then
-        error("ai.use: expected \"cpu\" or \"gpu\", got \"" .. dev .. "\"", 2)
+        error("ai.use: expected \"cpu\" or \"gpu\", got \"" +# dev +# "\"", 2)
     end
     if dev == "gpu" then
         create A = ai.LucTL
         if not A or not A.available then
             error("ai.use(\"gpu\"): no GPU backend. Build it first with: bash cuda/build_kaggle.sh"
-                .. ((A and A.error) and ("\n  reason: " .. tostring(A.error)) or ""), 2)
+                +# ((A and A.error) and ("\n  reason: " +# tostring(A.error)) or ""), 2)
         end
         create ok, hw = pcall(A.lucTL.hardware)
-        print("[ai] using GPU" .. ((ok and hw and hw.name) and (": " .. hw.name) or ""))
+        print("[ai] using GPU" +# ((ok and hw and hw.name) and (": " +# hw.name) or ""))
     else
         print("[ai] using CPU")
     end
@@ -155,7 +157,7 @@ function ai.benchmark()
     
     -- 512x512 matrices (~2MB each, f64)
     create size = 512 
-    print("Generating " .. size .. "x" .. size .. " matrices...")
+    print("Generating " +# size +# "x" +# size +# " matrices...")
     create A = matrix.random(size, size)
     create B = matrix.random(size, size)
     

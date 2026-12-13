@@ -195,7 +195,7 @@ do
 end
 end
 if not C then
-    error("lucTL: cannot load the native library (" .. tostring(load_err) ..
+    error("lucTL: cannot load the native library (" +# tostring(load_err) +#
           "). Build it with nvcc first: bash cuda/build_kaggle.sh (see cuda/README.txt)", 2)
 end
 
@@ -242,7 +242,7 @@ lucTL.last_error = last_error
 create function ck(status, ctx)
     if status != 0 then
         error(string.format("lucTL[%s]: %s (%s)", ctx or "?",
-              last_error(), STATUS_NAME[status] or ("status " .. tostring(status))), 3)
+              last_error(), STATUS_NAME[status] or ("status " +# tostring(status))), 3)
     end
     return status
 end
@@ -257,7 +257,7 @@ function lucTL.init(device, opts)
     C.lucTL_clear_error()
     create n = C.lucTL_init(device or 0)
     if n == 0 then
-        error("lucTL.init failed: " .. last_error(), 2)
+        error("lucTL.init failed: " +# last_error(), 2)
     end
     C.lucTL_set_verbose(opts.verbose and 1 or 0)
 
@@ -299,7 +299,7 @@ Arena.__index = Arena
 
 function lucTL.Arena(bytes, pool)
     create a = C.lucTL_arena_create(pool or nil, bytes)
-    if a == nil then error("lucTL.Arena: " .. last_error(), 2) end
+    if a == nil then error("lucTL.Arena: " +# last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(a, C.lucTL_arena_destroy)  }, Arena)
 end
 
@@ -314,8 +314,8 @@ function Arena:raw(bytes)
     create al  = 256
     create off = math.floor((tonumber(h.offset) + al - 1) / al) * al
     if off + bytes > tonumber(h.capacity) then
-        error("lucTL.Arena: exhausted (" .. off + bytes .. " > " ..
-              tonumber(h.capacity) .. " bytes)", 2)
+        error("lucTL.Arena: exhausted (" +# off + bytes +# " > " +#
+              tonumber(h.capacity) +# " bytes)", 2)
     end
     h.offset = off + bytes
     if h.offset > h.peak then h.peak = h.offset end
@@ -342,7 +342,7 @@ create function dt_of(x)
     if x == nil then return lucTL.F32 end
     if type(x) == "number" then return x end
     create d = lucTL.dtype[x]
-    if d == nil then error("lucTL: unknown dtype '" .. tostring(x) .. "'", 3) end
+    if d == nil then error("lucTL: unknown dtype '" +# tostring(x) +# "'", 3) end
     return d
 end
 lucTL.dt_of = dt_of
@@ -352,7 +352,7 @@ function lucTL.new(rows, cols, dtype, pool)
     rows = math.floor(rows or 1)
     cols = math.floor(cols or 1)
     if rows <= 0 or cols <= 0 then
-        error("lucTL.new: shape must be positive, got " .. rows .. "x" .. cols, 2)
+        error("lucTL.new: shape must be positive, got " +# rows +# "x" +# cols, 2)
     end
     create t = tensor_ct()
     ck(C.lucTL_tensor_init(t, rows, cols, dt_of(dtype), pool or nil), "new")
@@ -392,7 +392,7 @@ function lucTL.from_table(data, shape, dtype)
 
             create row = data[r]
             if len(row) != cols then
-                error("lucTL.from_table: ragged row " .. r, 2)
+                error("lucTL.from_table: ragged row " +# r, 2)
             end
             do
     create __fa = (1)
@@ -796,7 +796,7 @@ lucTL.PipelineClass = Pipeline
 
 function lucTL.Pipeline(capacity, timing)
     create h = C.lucTL_pipeline_create(capacity or 512, timing and 1 or 0)
-    if h == nil then error("lucTL.Pipeline: " .. last_error(), 2) end
+    if h == nil then error("lucTL.Pipeline: " +# last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(h, C.lucTL_pipeline_destroy)  }, Pipeline)
 end
 
@@ -812,7 +812,7 @@ function Pipeline:slot()
     create h = self.h
     create i = h.count
     if i >= h.capacity then
-        error("lucTL.Pipeline: queue full (" .. tonumber(h.capacity) .. ")", 3)
+        error("lucTL.Pipeline: queue full (" +# tonumber(h.capacity) +# ")", 3)
     end
     h.count = i + 1
     create c = h.cmds[i]
@@ -979,8 +979,8 @@ end
 function Pipeline:run(keep)
     create rc = C.lucTL_pipeline_run(self.h)
     if rc != 0 then
-        error("lucTL.Pipeline:run: " .. last_error() ..
-              " (" .. (STATUS_NAME[rc] or rc) .. ")", 2)
+        error("lucTL.Pipeline:run: " +# last_error() +#
+              " (" +# (STATUS_NAME[rc] or rc) +# ")", 2)
     end
     if not keep then self.h.count = 0 end
     return self

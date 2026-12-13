@@ -73,7 +73,7 @@ static int ed_set_ntabs(Editor *e){
     return 2+n;
 }
 static int ed_set_nrows(Editor *e,int tab){
-    if(tab==0) return 12;   /* appearance + autosave + explorer bar + terminal panel */
+    if(tab==0) return 13;   /* appearance + autosave + auto-close + explorer bar + terminal panel */
     if(tab==1) return KB_COUNT;
     { int pi=ed_set_plug_tab(e,tab); if(pi>=0) return e->plugs[pi].nset; }
     return 1;
@@ -110,6 +110,7 @@ static void ed_set_row_text(Editor *e,int tab,int row,char *label,size_t lcap,
         else if(row==9){ snprintf(label,lcap,"Terminal height"); snprintf(val,vcap,"%d rows",e->panel_h); *kind=SET_VALUE; }
         else if(row==10){ snprintf(label,lcap,"Terminal content"); snprintf(val,vcap,"%s",e->panel_content); }
         else if(row==11){ snprintf(label,lcap,"Auto-save (30s idle)"); snprintf(val,vcap,e->opt_autosave?"on":"off"); *kind=SET_TOGGLE; }
+        else if(row==12){ snprintf(label,lcap,"Auto-close ( [ { \" '"); snprintf(val,vcap,e->opt_autoclose?"on":"off"); *kind=SET_TOGGLE; }
         return;
     }
     if(tab==1){
@@ -270,6 +271,7 @@ static void ed_set_activate(Editor *e){
             ed_cfg_save(e); e->set_full=1;
         }
         else if(row==11){ e->opt_autosave=!e->opt_autosave; e->last_edit_tick=GetTickCount(); ed_cfg_save(e); e->set_full=1; }
+        else if(row==12){ e->opt_autoclose=!e->opt_autoclose; ed_cfg_save(e); e->set_full=1; }
         return;
     }
     if(tab==1){
@@ -306,17 +308,15 @@ static void ed_set_draw(Editor *e,int W,int H){
     cw=bw-ED_SETW-3;
     cx0=x0+3+ED_SETW;   /* first content cell, 1-based */
     /* top border + header */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x8c",y0+1,x0+1,EC_X[XI_MODB],TH_TDIM);
-    for(k=0;k<bw-2;k++) fputs("\xe2\x94\x80",stdout);
-    printf("\xe2\x94\x90\x1b[0m");
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",y0+2,x0+1,EC_X[XI_PAN],EC_X[XI_MFG]);
+    /* no outer frame line (LCode modals are borderless) */
+    printf("\x1b[%d;%dH%s %s%s",y0+2,x0+1,EC_X[XI_MODF],EC_X[XI_PAN],EC_X[XI_MFG]);
     printf(" settings");
     for(k=9;k<bw-2;k++) fputc(' ',stdout);
-    printf("%s%s\xe2\x94\x82\x1b[0m",EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[0m");
     for(i=0;i<rows;i++){
         int yy=y0+3+i;
         int ti=e->set_tab_top+i;
-        printf("\x1b[%d;%dH%s%s\xe2\x94\x82",yy,x0+1,EC_X[XI_MODB],TH_TDIM);
+        printf("\x1b[%d;%dH%s %s%s",yy,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM);
         if(ti<ntabs){
             const char *t="?";
             if(ti==0) t="Appearance";
@@ -393,10 +393,9 @@ static void ed_set_draw(Editor *e,int W,int H){
             fputs(EC_X[XI_MOD],stdout);
             for(k=0;k<cw;k++) fputc(' ',stdout);
         }
-        printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",yy,x0+bw,EC_X[XI_MODB],TH_TDIM);
     }
     /* footer + bottom border */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82%s%s",y0+3+rows,x0+1,EC_X[XI_MODB],TH_TDIM,EC_X[XI_MODF],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s%s%s",y0+3+rows,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM,EC_X[XI_MODF],TH_TDIM);
     { const char *hint;
       if(e->set_tab==1&&e->set_key_cap==1) hint=" Press keys  Esc cancel";
       else if(e->set_tab==1&&e->set_key_cap==2) hint=" Enter confirm  Esc cancel";
@@ -406,10 +405,7 @@ static void ed_set_draw(Editor *e,int W,int H){
       if(used>bw-2) used=bw-2;
       fwrite(hint,1,(size_t)used,stdout);
       for(kk=used;kk<bw-2;kk++) fputc(' ',stdout); }
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",y0+3+rows,x0+bw,EC_X[XI_MODB],TH_TDIM);
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x94",y0+4+rows,x0+1,EC_X[XI_MODB],TH_TDIM);
-    for(k=0;k<bw-2;k++) fputs("\xe2\x94\x80",stdout);
-    printf("\xe2\x94\x98\x1b[0m");
+    /* no outer frame line (LCode modals are borderless) */
     if(e->set_edit&&e->set_cur_x>0)
         printf("\x1b[%d;%dH\x1b[?25h",e->set_cur_y,e->set_cur_x);
 }
@@ -470,8 +466,8 @@ static void ed_menu_pick(Editor *e,int id){
     }
     else if(id==MA_TEXT_PASTE){
         size_t n=0; char *s=ed_sys_paste(&n);
-        if(s){ ed_insert_bytes(e,s,n); free(s); }
-        else if(e->clip) ed_insert_bytes(e,e->clip,e->cliplen);
+        if(s){ ed_paste_text(e,s,n); free(s); }
+        else if(e->clip) ed_paste_text(e,e->clip,e->cliplen);
         else snprintf(e->status,sizeof e->status,"clipboard empty");
     }
     else if(id==MA_RENAME){ if(e->exsel_ok) ed_naming_start(e,3); }
@@ -486,7 +482,7 @@ static void ed_menu_pick(Editor *e,int id){
         b=e->fcb; { const char *p=b, *l=NULL; while(*p){ if(*p=='\\'||*p=='/') l=p; p++; } if(l) b=l+1; }
         snprintf(base,sizeof base,"%s",b);
         ed_unique(cand,sizeof cand,e->menudir,base,e->fcb_dir);
-        snprintf(dest,sizeof dest,"%s\\%s",e->menudir,cand);
+        snprintf(dest,sizeof dest,"%s" ED_S "%s",e->menudir,cand);
         if(ed_copy_tree(e->fcb,dest,0)){ ex_reveal(e,dest); snprintf(e->status,sizeof e->status,"pasted '%s'",cand); }
         else snprintf(e->status,sizeof e->status,"paste failed");
     }

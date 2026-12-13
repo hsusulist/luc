@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define LUC_VERSION   "LUC 0.2.0-beta-1"
+#define LUC_VERSION   "LUC 0.2.0-beta-2"
 #define LUC_MAXREG    200
 #define LUC_MAXUPVAL  60
 #define LUC_MAXCI     220
@@ -62,10 +62,16 @@ struct Table {
 };
 
 typedef struct { unsigned char instack; unsigned char idx; } UpvalDesc;
+/* a local variable's name and where it lives, for error messages ("local 'x'") */
+typedef struct LocVarInfo { Str *name; int reg, startpc, endpc; } LocVarInfo;
+
 struct Proto {
     Obj o;
     uint32_t *code; int ncode, ccap;
     int      *lines;
+    LocVarInfo *locv; int nlocv, locvcap;   /* debug names of locals */
+    Str     **upnm;                         /* debug names of upvalues (nup) */
+    int linedef;                            /* line where the function starts */
     Value    *k;    int nk, kcap;
     Proto   **p;    int np, pcap;
     UpvalDesc upvals[LUC_MAXUPVAL];
@@ -163,6 +169,7 @@ enum {
 /* 2. global VM state (core) */
 
 typedef struct ErrJmp { jmp_buf jb; struct ErrJmp *prev; } ErrJmp;
+extern ErrJmp *luc_pcall_jb;   /* the handler pcall/xpcall set: errors it catches skip the costly report details */
 
 typedef struct { LucState *co; double wake; } SchedEntry;
 
@@ -193,6 +200,8 @@ extern LucV V;
 /* yield machinery (core, for coro/task) */
 typedef struct YieldPt { jmp_buf jb; struct YieldPt *prev; LucState *co; int cdepth; } YieldPt;
 extern YieldPt *g_yp;
+extern int    luc_argc;               /* main() argv, for os.args() */
+extern char **luc_argv;
 
 /* core funcs for libs */
 
@@ -210,6 +219,9 @@ const char *type_name(Value v);
 /* errors */
 void luc_error(const char *fmt,...);
 void luc_throw(Value err);
+void luc_dg_user(const char *msg);                          /* error("...") from LUC code */
+void luc_report_error(const char *msg,const char *context); /* the full, Rust-style report */
+void luc_dg_add_source(const char *name,const char *src,int len);
 
 /* strings */
 Str *str_new(const char *s,int len);

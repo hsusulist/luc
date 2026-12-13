@@ -34,7 +34,7 @@ end
 --  Cached device scratch, keyed by "rows x cols" (pool-backed)
 create scratch = {}
 create function dev_scratch(slot, rows, cols)
-    create key = slot .. ":" .. rows .. "x" .. cols
+    create key = slot +# ":" +# rows +# "x" +# cols
     create t = scratch[key]
     if not t then
         t = luaTL.new(rows, cols, F32)

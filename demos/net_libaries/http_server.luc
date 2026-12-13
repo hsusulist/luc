@@ -8,11 +8,11 @@ http.cors("*")
 
 http.get("/", function(req, res)
     res:html("<h1>luc server</h1><p>Try <a href='/hello/world?shout=1'>/hello/world</a>, "
-        .. "<a href='/api/notes'>/api/notes</a></p>")
+        +# "<a href='/api/notes'>/api/notes</a></p>")
 end)
 
 http.get("/hello/:name", function(req, res)
-    create msg = "hello " .. req.params.name
+    create msg = "hello " +# req.params.name
     if req.query.shout != nil then msg = msg:upper() end
     res:send(msg)
 end)

@@ -1,24 +1,22 @@
 # LCode Linux backend
 
-This directory is selected by `src/luc_core.c` for non-Windows builds. It is
-the first POSIX terminal backend and currently provides file loading, editing,
-and saving with raw terminal input.
+LCode on Linux and macOS is the same editor as `src/lcode-window/`, built from the
+same files. This folder only holds:
 
-This is an initial port, not feature parity with the Windows editor yet; the
-Linux build currently does not use the copied Windows explorer, search,
-settings, plugin, or integrated-terminal modules.
+| File | Purpose |
+| --- | --- |
+| `lcode_posix.h` | the small part of the Win32 API LCode uses, on top of POSIX + xterm escapes |
+| `lcode.c` | includes `lcode_posix.h`, then `../lcode-window/lcode.c` |
 
-From the repository root in Linux, build and run it with:
+| Windows API | Linux |
+| --- | --- |
+| console input, mouse | raw `termios`, xterm SGR mouse (1000/1002/1006), modifyOtherKeys |
+| window size | `TIOCGWINSZ`, `SIGWINCH` |
+| `FindFirstFile`, file attributes | `opendir` + `fnmatch`, `lstat` |
+| `CreateProcess`, pipes | `fork` + `/bin/sh -c`, `pipe` |
+| clipboard | `wl-copy`/`wl-paste`, `xclip` or `xsel`; otherwise copy goes through OSC 52 |
+| `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%` | `~/.local/share`, `~/.config` (XDG), `$HOME` |
 
-```sh
-gcc -O2 -std=gnu99 -o luc src/luc_core.c src/luc_libs.c src/luc_trans.c -lm -ldl
-./luc --lcode path/to/file.luc
-```
-
-Use the arrow keys to move, Enter to insert a line break, Backspace to delete,
-Ctrl+S to save, and Ctrl+Q to save and quit. When no path is supplied, Ctrl+S
-creates `untitled.luc` in the current directory.
-
-The Windows implementation remains in `src/lcode-window/`. Linux-specific
-terminal, filesystem, and editor features can be developed here without
-changing the Windows implementation.
+Platform differences in the editor itself (shell command line, quoting, path
+separator, background processes) are `#if defined(_WIN32)` blocks in
+`src/lcode-window/`, so a feature added there works on both systems.

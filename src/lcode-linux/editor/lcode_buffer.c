@@ -23,23 +23,26 @@ static void ed_scrollbar_geom(Editor *e,int rows,int *start,int *length){
     if(len<1) len=1;
     if(len>rows) len=rows;
     max_top=(size_t)rows<len?0:(size_t)(rows-len);
-    slot=(int)((long long)e->top*(long long)max_top/(long long)(total-(size_t)rows));
+    /* rounded, so slot -> top -> slot round-trips and the thumb doesn't jitter while dragged */
+    slot=(int)(((long long)e->top*(long long)max_top+(long long)(total-(size_t)rows)/2)
+               /(long long)(total-(size_t)rows));
     if(slot<0) slot=0;
     if(slot>(int)max_top) slot=(int)max_top;
     *start=slot; *length=len;
 }
+/* Scroll-bar drag/click: moves the VIEW only. Cursor and selection stay where they are,
+   exactly like the mouse wheel (the view snaps back to the cursor on the next edit/move). */
 static void ed_scrollbar_set(Editor *e,int rows,int slot,int length){
-    size_t oldtop=e->top, maxline, maxslot;
-    size_t rel=e->cy>=oldtop?e->cy-oldtop:0;
+    size_t maxline, maxslot;
     if(e->n<=(size_t)rows){ e->top=0; return; }
     maxline=e->n-(size_t)rows;
     maxslot=(size_t)(rows-length);
     if(slot<0) slot=0;
     if((size_t)slot>maxslot) slot=(int)maxslot;
-    e->top=maxslot?(size_t)((long long)slot*(long long)maxline/(long long)maxslot):0;
-    e->cy=e->top+rel;
-    if(e->cy>=e->n) e->cy=e->n-1;
-    if(e->cy>=e->top+(size_t)rows) e->cy=e->top+(size_t)rows-1;
+    e->top=maxslot?(size_t)(((long long)slot*(long long)maxline+(long long)maxslot/2)
+                           /(long long)maxslot):0;
+    if(e->top>maxline) e->top=maxline;
+    e->sug_on=0;
     e->status[0]=0;
 }
 
@@ -64,7 +67,7 @@ static int ed_chw(unsigned char c,int col){
 
 /* Printable form; binaries stay viewable */
 static unsigned char ed_chshow(unsigned char c){
-    if(c=='\t'||c>=32&&c!=127) return c;
+    if(c=='\t'||(c>=32&&c!=127)) return c;
     return '.';
 }
 
@@ -119,22 +122,6 @@ static void ed_backspace(Editor *e){
     }
 }
 
-static void ed_newline(Editor *e){
-    ed_clamp(e);
-    if(e->is_binary){ snprintf(e->status,sizeof e->status,"binary file is read-only"); return; }
-    ed_undo_push(e,0);
-    if(e->sel_on) ed_sel_delete(e);
-    { EdLine *l=&e->ln[e->cy];
-      ed_ins_line(e,e->cy+1);
-      l=&e->ln[e->cy];
-      EdLine *nl=&e->ln[e->cy+1];
-      size_t tail=l->len-e->cx;
-      ed_line_reserve(nl,tail);
-      memcpy(nl->b,l->b+e->cx,tail); nl->b[tail]=0; nl->len=tail;
-      l->b[e->cx]=0; l->len=e->cx;
-      e->cy++; e->cx=0; e->dirty=1; ed_note_edit(e); e->diag_pending=1; e->recovery_pending=1; e->status[0]=0; }
-}
-
 static void ed_copy_line(Editor *e){
     ed_clamp(e);
     { EdLine *l=&e->ln[e->cy];
@@ -145,17 +132,21 @@ static void ed_copy_line(Editor *e){
 }
 
 /* Text selection: ordered (sy,sx)-(ey,ex) between anchor and cursor */
+/* A position past the end of the buffer (stale anchor after the file shrank) snaps to the
+   end of the last line; a column past its line's end snaps to that line's end. */
+static void ed_pos_clamp(Editor *e,size_t *y,size_t *x){
+    if(*y>=e->n){ *y=e->n-1; *x=e->ln[*y].len; }
+    if(*x>e->ln[*y].len) *x=e->ln[*y].len;
+}
 static void ed_sel_norm(Editor *e,size_t *sy,size_t *sx,size_t *ey,size_t *ex){
     *sy=e->sel_ay; *sx=e->sel_ax; *ey=e->cy; *ex=e->cx;
+    if(e->n==0){ *sy=*ey=0; *sx=*ex=0; return; }
+    /* clamp BEFORE ordering: clamping after could leave start > end (negative length) */
+    ed_pos_clamp(e,sy,sx);
+    ed_pos_clamp(e,ey,ex);
     if(*ey<*sy||(*ey==*sy&&*ex<*sx)){
         size_t t=*sy;*sy=*ey;*ey=t; t=*sx;*sx=*ex;*ex=t;
     }
-    /* stale anchor (file shrank underneath): clamp into range */
-    if(e->n==0){ *sy=*ey=0; *sx=*ex=0; return; }
-    if(*sy>=e->n) *sy=e->n-1;
-    if(*ey>=e->n) *ey=e->n-1;
-    if(*sx>e->ln[*sy].len) *sx=e->ln[*sy].len;
-    if(*ex>e->ln[*ey].len) *ex=e->ln[*ey].len;
 }
 static int ed_sel_empty(Editor *e){
     size_t sy,sx,ey,ex;
@@ -208,41 +199,14 @@ static void ed_sel_delete(Editor *e){
     if(e->clip) ed_sys_copy(e->clip,e->cliplen);
 }
 
-/* Windows clipboard (UTF-8); lets ^C/^V cross into other apps */
+/* System clipboard (UTF-8): wl-copy / xclip / xsel, else the terminal (OSC 52) */
 static int ed_sys_copy(const char *s,size_t len){
-    int wlen;
-    HGLOBAL h; wchar_t *w;
     if(len==0||len>0x7FFFFF00) return 0;
-    wlen=MultiByteToWideChar(CP_UTF8,0,s,(int)len,NULL,0);
-    if(wlen<=0) return 0;
-    h=GlobalAlloc(GMEM_MOVEABLE,(wlen+1)*sizeof(wchar_t));
-    if(!h) return 0;
-    w=(wchar_t*)GlobalLock(h);
-    MultiByteToWideChar(CP_UTF8,0,s,(int)len,w,wlen); w[wlen]=0;
-    GlobalUnlock(h);
-    if(!OpenClipboard(NULL)){ GlobalFree(h); return 0; }
-    EmptyClipboard();
-    SetClipboardData(CF_UNICODETEXT,h);   /* system owns h now */
-    CloseClipboard();
-    return 1;
+    return lc_clip_copy(s,len);
 }
 /* Returns malloc'd UTF-8 text or NULL; caller frees */
 static char *ed_sys_paste(size_t *outlen){
-    HGLOBAL h; const wchar_t *w; int n; char *s;
-    *outlen=0;
-    if(!OpenClipboard(NULL)) return NULL;
-    h=GetClipboardData(CF_UNICODETEXT);
-    if(!h){ CloseClipboard(); return NULL; }
-    w=(const wchar_t*)GlobalLock(h);
-    if(!w){ CloseClipboard(); return NULL; }
-    n=WideCharToMultiByte(CP_UTF8,0,w,-1,NULL,0,NULL,NULL);
-    if(n<=1){ GlobalUnlock(h); CloseClipboard(); return NULL; }
-    s=(char*)malloc((size_t)n);
-    if(!s){ GlobalUnlock(h); CloseClipboard(); return NULL; }
-    WideCharToMultiByte(CP_UTF8,0,w,-1,s,n,NULL,NULL);
-    GlobalUnlock(h); CloseClipboard();
-    *outlen=(size_t)(n-1);
-    return s;
+    return lc_clip_paste(outlen);
 }
 static int ed_clip_has_text(Editor *e){
     size_t n=0;
@@ -293,7 +257,7 @@ static void ed_undo_push(Editor *e,int op){
     e->un_last_op=op; e->un_last_time=now;
 }
 static void ed_undo_apply(Editor *e,EdUndo *u){
-    size_t k, s=0, n=1, at=0;
+    size_t k, n=1, at=0;
     for(k=0;k<e->n;k++) free(e->ln[k].b);
     free(e->ln); e->ln=NULL; e->n=0; e->cap=0;
     for(k=0;k<u->len;k++) if(u->data[k]=='\n') n++;
@@ -350,12 +314,31 @@ static void ed_redo(Editor *e){
 }
 
 static void ed_load(Editor *e);
+/* Line-ending style of the file as it is on disk, so saving keeps it: CRLF files stay CRLF
+   (no whole-file git diff on Windows) and a file without a final newline doesn't gain one.
+   Missing/new files: LF with a final newline. */
+static void ed_eol_probe(const char *path,int *crlf,int *final_nl){
+    int len=0, i, nl=0, cr=0;
+    char *src=read_file(path,&len);
+    *crlf=0; *final_nl=1;
+    if(!src) return;
+    for(i=0;i<len;i++) if(src[i]=='\n'){ nl++; if(i>0&&src[i-1]=='\r') cr++; }
+    *crlf = nl>0 && cr*2>=nl;          /* majority wins for mixed files */
+    *final_nl = len==0 || src[len-1]=='\n';
+    free(src);
+}
 static int ed_save_to(EdLine *ln,size_t n,const char *path){
-    FILE *f=fopen(path,"wb");
+    FILE *f;
     size_t i;
+    int crlf, final_nl;
+    ed_eol_probe(path,&crlf,&final_nl);
+    f=fopen(path,"wb");
     if(!f) return 0;
-    for(i=0;i<n;i++){ if(ln[i].len) fwrite(ln[i].b,1,ln[i].len,f); fputc('\n',f); }
-    fclose(f);
+    for(i=0;i<n;i++){
+        if(ln[i].len) fwrite(ln[i].b,1,ln[i].len,f);
+        if(i+1<n || final_nl) fputs(crlf?"\r\n":"\n",f);
+    }
+    if(fclose(f)!=0) return 0;          /* e.g. disk full: report the save as failed */
     return 1;
 }
 
@@ -464,10 +447,10 @@ static int ed_recovery_path(char *out,size_t cap){
     char root[1024],dir[1100]; DWORD n;
     n=GetEnvironmentVariableA("LOCALAPPDATA",root,sizeof root);
     if(!n||n>=sizeof root||!root[0]) return 0;
-    if(snprintf(dir,sizeof dir,"%s\\LUC",root)>=(int)sizeof dir||
-       snprintf(out,cap,"%s\\LCode\\recovery.bin",dir)>=(int)cap) return 0;
+    if(snprintf(dir,sizeof dir,"%s/LUC",root)>=(int)sizeof dir||
+       snprintf(out,cap,"%s/LCode/recovery.bin",dir)>=(int)cap) return 0;
     if(!CreateDirectoryA(dir,NULL)&&GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
-    if(snprintf(dir,sizeof dir,"%s\\LCode",root)>=(int)sizeof dir) return 0;
+    if(snprintf(dir,sizeof dir,"%s/LCode",root)>=(int)sizeof dir) return 0;
     if(!CreateDirectoryA(dir,NULL)&&GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
     return 1;
 }

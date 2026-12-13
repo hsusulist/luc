@@ -24,7 +24,8 @@ static void ex_target_dir(Editor *e,char *out,size_t cap){
         const char *f=e->ex[e->exsel].full, *b=NULL, *p;
         for(p=f;*p;p++) if(*p=='\\'||*p=='/') b=p;
         if(b){ size_t n=(size_t)(b-f);
-            if(n>=cap) n=cap-1; memcpy(out,f,n); out[n]=0;
+            if(n>=cap) n=cap-1;
+            memcpy(out,f,n); out[n]=0;
             if(!out[0]) snprintf(out,cap,".");
             return; }
     }
@@ -97,7 +98,7 @@ static void ex_reveal(Editor *e,const char *full){
     { char *b=NULL, *p;
       for(p=dir;*p;p++) if(*p=='\\'||*p=='/') b=p;
       if(b) *b=0; else snprintf(dir,sizeof dir,"."); }
-    ex_refresh(e);
+    ex_refresh_keep(e);   /* other open folders stay open */
     /* Walk parts under exdir */
     dl=strlen(e->exdir);
     if(strncmp(full,e->exdir,dl)!=0) return;
@@ -112,7 +113,9 @@ static void ex_reveal(Editor *e,const char *full){
           for(j=0;j<e->exn;j++) if(e->ex[j].isdir){
               const char *bn=e->ex[j].full+strlen(e->ex[j].full);
               while(bn>e->ex[j].full&&bn[-1]!='\\'&&bn[-1]!='/') bn--;
-              if(!strcmp(bn,comp)){ ex_expand(e,j); found=1; break; } }
+              /* the folder on this path (not another one with the same name) */
+              if(!strcmp(bn,comp)&&!strncmp(e->ex[j].full,full,q)&&strlen(e->ex[j].full)==q){
+                  ex_expand(e,j); found=1; break; } }
           if(!found) break; }
         pos=q;
         while(full[pos]=='\\'||full[pos]=='/') pos++;
@@ -134,15 +137,15 @@ static int ed_copy_tree(const char *src,const char *dst,int depth){
     if(depth>32) return 0;
     if(!CreateDirectoryA(dst,NULL) && GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
     { char pat[1120]; WIN32_FIND_DATAA fd; HANDLE fh;
-      snprintf(pat,sizeof pat,"%s\\*",src);
+      snprintf(pat,sizeof pat,"%s/*",src);
       fh=FindFirstFileA(pat,&fd);
       if(fh==INVALID_HANDLE_VALUE) return 0;
       i=0;
       do{
           if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
           { char s2[1120], d2[1120];
-            snprintf(s2,sizeof s2,"%s\\%s",src,fd.cFileName);
-            snprintf(d2,sizeof d2,"%s\\%s",dst,fd.cFileName);
+            snprintf(s2,sizeof s2,"%s/%s",src,fd.cFileName);
+            snprintf(d2,sizeof d2,"%s/%s",dst,fd.cFileName);
             if(!ed_copy_tree(s2,d2,depth+1)){ FindClose(fh); return 0; } }
           if(++i>2000){ FindClose(fh); return 0; }
       }while(FindNextFileA(fh,&fd));
@@ -162,7 +165,7 @@ static void ed_unique(char *out,size_t cap,const char *dir,const char *name,int 
     for(k=0;k<1000;k++){
         if(k==0) snprintf(cand,sizeof cand,"%s - copy%s",stem,ext);
         else snprintf(cand,sizeof cand,"%s - copy (%d)%s",stem,k+1,ext);
-        { char full[1120]; snprintf(full,sizeof full,"%s\\%s",dir,cand);
+        { char full[1120]; snprintf(full,sizeof full,"%s/%s",dir,cand);
           if(GetFileAttributesA(full)==INVALID_FILE_ATTRIBUTES){
               snprintf(out,cap,"%s",cand); return; } }
     }
@@ -186,13 +189,13 @@ static int ed_delete_tree(const char *path,int depth){
         if(!(a&FILE_ATTRIBUTE_REPARSE_POINT)){
             char pat[1120]; WIN32_FIND_DATAA fd; HANDLE fh;
             if(depth>32) return 0;
-            snprintf(pat,sizeof pat,"%s\\*",path);
+            snprintf(pat,sizeof pat,"%s/*",path);
             fh=FindFirstFileA(pat,&fd);
             if(fh!=INVALID_HANDLE_VALUE){
                 do{
                     char sub[1120];
                     if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
-                    snprintf(sub,sizeof sub,"%s\\%s",path,fd.cFileName);
+                    snprintf(sub,sizeof sub,"%s/%s",path,fd.cFileName);
                     if(!ed_delete_tree(sub,depth+1)){ FindClose(fh); return 0; }
                 }while(FindNextFileA(fh,&fd));
                 FindClose(fh);
@@ -271,17 +274,41 @@ static void ed_delete_do(Editor *e){
 /* Insert the untitled placeholder row for a new file/folder (VSCode style).
    It sits right below the selected entry (first child when a folder) and is
    only materialized on disk when the name is confirmed. */
+/* Does item i live directly inside folder dir? */
+static int ex_in_dir(Editor *e,size_t i,const char *dir){
+    const char *f=e->ex[i].full, *b=NULL, *p; size_t n;
+    for(p=f;*p;p++) if(*p=='\\'||*p=='/') b=p;
+    if(!b) return 0;
+    n=(size_t)(b-f);
+    return strlen(dir)==n&&!strncmp(f,dir,n);
+}
 static void ed_nam_place(Editor *e,int isdir){
-    size_t at; int dep; char full[1120];
+    size_t at, j; int dep, placed=0; char full[1120];
+    const char *dir=e->namdir[0]?e->namdir:e->exdir;
+    /* The row goes where the file will really be created (namdir): inside the
+       selected folder, next to the selected file, or into the folder named by
+       the menu (project root = top of the tree). */
     if(e->exsel_ok&&e->exsel<e->exn){
-        if(e->ex[e->exsel].isdir){
+        if(e->ex[e->exsel].isdir&&!strcmp(e->ex[e->exsel].full,dir)){
             if(!e->ex[e->exsel].expanded) ex_expand(e,e->exsel);
-            at=e->exsel+1; dep=e->ex[e->exsel].depth+1;
-        } else { at=e->exsel+1; dep=e->ex[e->exsel].depth; }
-    } else { at=0; dep=1; }
+            at=e->exsel+1; dep=e->ex[e->exsel].depth+1; placed=1;
+        } else if(!e->ex[e->exsel].isdir&&ex_in_dir(e,e->exsel,dir)){
+            at=e->exsel+1; dep=e->ex[e->exsel].depth; placed=1;
+        }
+    }
+    if(!placed){
+        at=0; dep=1;
+        for(j=0;j<e->exn;j++)
+            if(e->ex[j].isdir&&!strcmp(e->ex[j].full,dir)){
+                if(!e->ex[j].expanded) ex_expand(e,j);
+                at=j+1; dep=e->ex[j].depth+1;
+                e->exsel=j; e->exsel_ok=1;
+                break;
+            }
+    }
     if(at>e->exn) at=e->exn;
     if(e->exn>=ED_EX_MAX) return;   /* tree full: type blind, still works */
-    snprintf(full,sizeof full,"%s\\untitled",e->namdir[0]?e->namdir:".");
+    snprintf(full,sizeof full,"%s/untitled",e->namdir[0]?e->namdir:".");
     if(e->exn==e->excap){ e->excap=e->excap?e->excap*2:32;
         e->ex=(ExItem*)lrealloc(e->ex,sizeof(ExItem)*e->excap); }
     memmove(&e->ex[at+1],&e->ex[at],(e->exn-at)*sizeof(ExItem));
@@ -338,7 +365,7 @@ static void ed_naming_confirm(Editor *e){
     memcpy(name,e->namb+a,b-a); name[b-a]=0;
     { size_t k; for(k=0;name[k];k++) if(name[k]=='/'||name[k]=='\\'){ snprintf(e->status,sizeof e->status,"bad name"); ed_naming_cancel(e); return; }
       if(!strcmp(name,".")||!strcmp(name,"..")){ snprintf(e->status,sizeof e->status,"bad name"); ed_naming_cancel(e); return; } }
-    snprintf(dest,sizeof dest,"%s\\%s",e->namdir,name);
+    snprintf(dest,sizeof dest,"%s/%s",e->namdir,name);
     if(mode==1){
         FILE *f=fopen(dest,"wb");
         if(!f){ snprintf(e->status,sizeof e->status,"cannot create '%s'",dest); ed_naming_cancel(e); return; }
@@ -383,7 +410,8 @@ static void ed_popup_geom(Editor *e,int W,int H,int *x0,int *y0,int *w,int *h){
     bh=(e->menutitle[0]?1:0)+e->nitems; if(bh>H-1) bh=H-1; if(bh<1) bh=1;
     if(e->menu_anch){
         int ax=e->menu_ax, ay=e->menu_ay;
-        if(ax<0) ax=0; if(ay<1) ay=1;
+        if(ax<0) ax=0;
+        if(ay<1) ay=1;
         *x0=ax; *y0=ay;
         if(*x0+bw>W) *x0=W-bw;
         if(*x0<0) *x0=0;
@@ -402,10 +430,10 @@ static void ed_popup_draw(Editor *e,int W,int H){
     /* Borderless context menu: plain block, blue selection, title only for confirm */
     { int inner=bw, k, base=e->menutitle[0]?1:0, n;
       if(e->menutitle[0]){
-          printf("\x1b[%d;%dH\x1b[48;2;28;28;28m",y0+1,x0+1);
+          printf("\x1b[%d;%dH%s",y0+1,x0+1,EC_X[XI_POP]);
           { int tl=(int)strlen(e->menutitle);
             if(tl>inner) tl=inner;
-            printf("\x1b[90m%.*s",tl,e->menutitle);
+            printf("%s%.*s",TH_TDIM,tl,e->menutitle);
             for(k=tl;k<inner;k++) fputc(' ',stdout); }
           printf("\x1b[0m");
       }
@@ -413,9 +441,9 @@ static void ed_popup_draw(Editor *e,int W,int H){
       for(i=0;i<n;i++){
           int yy=y0+base+i;
           printf("\x1b[%d;%dH",yy+1,x0+1);
-          if(e->mitems[i].disabled) printf("\x1b[48;2;28;28;28m\x1b[90m");
-          else if(i==e->msel) printf("\x1b[48;2;0;120;215m\x1b[97m");
-          else printf("\x1b[48;2;28;28;28m\x1b[37m");
+          if(e->mitems[i].disabled) printf("%s%s",EC_X[XI_POP],TH_TDIM);
+          else if(i==e->msel) printf("%s",EC_X[XI_ACC]);
+          else printf("%s%s",EC_X[XI_POP],TH_TCUR);
           fputs(i==e->msel?"\xe2\x96\xb8 ":"  ",stdout);
           { int k2, L=(int)strlen(e->mitems[i].label);
             int maxl=inner-2;

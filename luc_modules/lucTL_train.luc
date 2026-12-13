@@ -331,7 +331,7 @@ lucTL.ProgramClass = Prog
 
 function lucTL.Program(capacity, timing)
     create h = C.lucTL_prog_create(capacity or 4096, timing and 1 or 0)
-    if h == nil then error("lucTL.Program: " .. lucTL.last_error(), 2) end
+    if h == nil then error("lucTL.Program: " +# lucTL.last_error(), 2) end
     return setmetatable({ "h":  ffi.gc(h, C.lucTL_prog_destroy)  }, Prog)
 end
 
@@ -345,7 +345,7 @@ function Prog:slot()
     create h = self.h
     create i = h.count
     if i >= h.capacity then
-        error("lucTL.Program full (" .. tonumber(h.capacity) .. ")", 3)
+        error("lucTL.Program full (" +# tonumber(h.capacity) +# ")", 3)
     end
     h.count = i + 1
     create c = h.ops[i]
@@ -619,7 +619,7 @@ function Prog:async(on) self.h.flags = on and 0 or 1 return self end
 
 function Prog:run(keep)
     create rc = C.lucTL_prog_run(self.h)
-    if rc != 0 then error("Program:run: " .. lucTL.last_error(), 2) end
+    if rc != 0 then error("Program:run: " +# lucTL.last_error(), 2) end
     if not keep then self.h.count = 0 end
     return self
 end
@@ -632,7 +632,7 @@ end
 
 function Prog:replay()
     create rc = C.lucTL_prog_replay(self.h)
-    if rc != 0 then error("Program:replay: " .. lucTL.last_error(), 2) end
+    if rc != 0 then error("Program:replay: " +# lucTL.last_error(), 2) end
     return self
 end
 

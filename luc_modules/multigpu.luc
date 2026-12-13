@@ -1,0 +1,475 @@
+-- multigpu: data-parallel training on several GPUs for lanternl (LMTrain, backend = "gpu").
+--
+--   create model = ai.LMTrain({ "data": text, "backend": "gpu", "gpus": 2 })
+--   model:run()
+--
+-- How it works
+--   lucTL drives ONE GPU per process, so every GPU gets its own luc process:
+--   model:run() on the first GPU (rank 0, the script you started) launches the same
+--   script again once per extra GPU, with CUDA_VISIBLE_DEVICES set to that GPU.
+--   Every process trains on its own share of the training windows. Every
+--   `sync_every` steps (and at the end of each epoch) the weights of all GPUs are
+--   averaged, so all copies stay the same model. Validation, early stopping and
+--   auto_save are decided on rank 0 only; the extra processes exit when training ends
+--   and your script carries on in the first process with the trained model.
+--
+--   Processes talk through files in `ddp_dir` (default /dev/shm, else /tmp), so this
+--   works for GPUs in ONE machine (Kaggle 2x T4, a workstation). Linux only, like the
+--   GPU backend itself.
+--
+-- Config (LMTrain keys)
+--   gpus        = 2            use GPUs 0 and 1           (or a list: [0, 2, 3])
+--   sync_every  = 4            average weights every N steps (1 = every step)
+--   ddp_dir     = "/dev/shm/x" folder for the exchange files (default: a new temp folder)
+--   ddp_timeout = 300          seconds to wait for another GPU before giving up
+--
+-- The first GPU in the list must be the one the script runs on: 0 by default, or the
+-- value of the LUC_GPU environment variable.
+--
+-- Extra processes write their output to <ddp_dir>/rank<N>.log.
+
+create sformat = string.format
+create floor = math.floor
+
+create M = {}
+M.DEFAULT_SYNC_EVERY = 4
+M.DEFAULT_TIMEOUT = 300
+M.STARTUP_TIMEOUT = 900      -- the extra processes rebuild the data and model first
+
+create function env(k)
+    create v = os.getenv(k)
+    if v == nil or v == "" then return nil end
+    return v
+end
+
+create function is_windows()
+    if env("OS") == "Windows_NT" then return true end
+    create exe = os.exe and os.exe() or ""
+    return string.find(string.lower(exe), ".exe", 1, true) != nil
+end
+
+create function words(s)
+    create out = {}
+    create it = string.gmatch(s or "", "%S+")
+    create w = it()
+    while w != nil do out[len(out) + 1] = w w = it() end
+    return out
+end
+
+create function exists(path)
+    create f = io.open(path, "rb")
+    if f then f:close() return true end
+    return false
+end
+
+create function q(s)
+    return "'" +# string.gsub(tostring(s), "'", "'\\''") +# "'"
+end
+
+create function read_all(path)
+    create f = io.open(path, "rb")
+    if not f then return nil end
+    create s = f:read("a")
+    f:close()
+    return s
+end
+
+create function write_atomic(path, s)
+    create tmp = path +# ".tmp"
+    create f, err = io.open(tmp, "wb")
+    if not f then error(sformat("multigpu: cannot write %s: %s", tmp, tostring(err)), 0) end
+    f:write(s)
+    f:close()
+    os.remove(path)
+    create ok, rerr = os.rename(tmp, path)
+    if not ok then error(sformat("multigpu: cannot rename %s: %s", tmp, tostring(rerr)), 0) end
+end
+
+--- gpus value -> 1-based table of device ids, or nil for "not multi-GPU".
+function M.devices(g)
+    if g == nil or g == false then return nil end
+    create out = {}
+    create function add(v, where)
+        if type(v) != "number" or v != floor(v) or v < 0 then
+            error(sformat("LMTrain: 'gpus' %s must be a GPU number (0, 1, ...), got %s",
+                  where, tostring(v)), 0)
+        end
+        create i = 1
+        while i <= len(out) do
+            if out[i] == v then error(sformat("LMTrain: GPU %d is listed twice in 'gpus'", v), 0) end
+            i = i + 1
+        end
+        out[len(out) + 1] = v
+    end
+    if type(g) == "number" then
+        if g != floor(g) or g < 1 then
+            error(sformat("LMTrain: 'gpus' must be a positive whole number or a list of GPU numbers, got %s",
+                  tostring(g)), 0)
+        end
+        create i = 0
+        while i < g do add(i, "count") i = i + 1 end
+    elseif type(g) == "list" then
+        create i = 0
+        while i < len(g) do add(g[i], sformat("entry #%d", i + 1)) i = i + 1 end
+    elseif type(g) == "table" then
+        create i = 1
+        while i <= len(g) do add(g[i], sformat("entry #%d", i)) i = i + 1 end
+    else
+        error(sformat("LMTrain: 'gpus' must be a number or a list, got %s", type(g)), 0)
+    end
+    if len(out) == 0 then error("LMTrain: 'gpus' is an empty list", 0) end
+    return out
+end
+
+--- Physical id for CUDA_VISIBLE_DEVICES when the parent itself was restricted.
+create function visible_id(dev)
+    create vis = env("CUDA_VISIBLE_DEVICES")
+    if not vis then return tostring(dev) end
+    create ids = {}
+    create it = string.gmatch(vis, "[^,]+")
+    create part = it()
+    while part != nil do ids[len(ids) + 1] = part part = it() end
+    if dev + 1 > len(ids) then
+        error(sformat("LMTrain: GPU %d is not visible (CUDA_VISIBLE_DEVICES=%s)", dev, vis), 0)
+    end
+    return ids[dev + 1]
+end
+
+create function default_dir()
+    create base = "/tmp"
+    if exists("/dev/shm") or os.execute("test -d /dev/shm -a -w /dev/shm") then base = "/dev/shm" end
+    if env("TMPDIR") and base == "/tmp" then base = env("TMPDIR") end
+    create tag = sformat("%d_%d", os.time(), floor((os.now() % 1) * 1e6) + math.random(1, 999999))
+    return base +# "/luc_ddp_" +# tag
+end
+
+--- Build the shared context.  ops = { params = {{ n = count }, ...},
+---   read(i, buf, n), write(i, buf, n), add(i, buf, n), scale(i, s), newbuf(n) }
+function M.context(cfg, ops)
+    create devs = M.devices(cfg.gpus)
+    if devs == nil or len(devs) < 2 then return nil end
+    if is_windows() then
+        error("LMTrain: gpus > 1 needs Linux (the lucTL GPU backend is Linux only)", 0)
+    end
+    create D = { "world":  len(devs), "devices":  devs, "round":  0, "since":  0, "syncs":  0, "ops":  ops, "sync_seconds":  0 }
+    D.sync_every = cfg.sync_every or M.DEFAULT_SYNC_EVERY
+    if type(D.sync_every) != "number" or D.sync_every != floor(D.sync_every) or D.sync_every < 1 then
+        error(sformat("LMTrain: 'sync_every' must be a positive whole number, got %s", tostring(cfg.sync_every)), 0)
+    end
+    D.timeout = cfg.ddp_timeout or M.DEFAULT_TIMEOUT
+    if type(D.timeout) != "number" or D.timeout <= 0 then
+        error(sformat("LMTrain: 'ddp_timeout' must be a positive number of seconds, got %s", tostring(cfg.ddp_timeout)), 0)
+    end
+
+    create r = env("LUC_DDP_RANK")
+    if r then
+        D.rank = tonumber(r)
+        D.dir = env("LUC_DDP_DIR")
+        create w = tonumber(env("LUC_DDP_WORLD") or "")
+        if D.rank == nil or D.dir == nil or w == nil then
+            error("multigpu: LUC_DDP_RANK is set but LUC_DDP_DIR / LUC_DDP_WORLD are missing", 0)
+        end
+        if w != D.world then
+            error(sformat("multigpu: this process was started for %d GPUs but the script asks for %d", w, D.world), 0)
+        end
+    else
+        D.rank = 0
+        create own = tonumber(env("LUC_GPU") or "0") or 0
+        if devs[1] != own then
+            error(sformat("LMTrain: the first GPU in 'gpus' must be the one this script runs on (GPU %d). "
+                  +# "Put %d first, or start the script with LUC_GPU=%d.", own, own, devs[1]), 0)
+        end
+        D.dir = cfg.ddp_dir or default_dir()
+        D.own_dir = (cfg.ddp_dir == nil)
+    end
+
+    create function path(kind, k, rank)
+        return sformat("%s/%s%d_%d", D.dir, kind, k, rank)
+    end
+    D.path = path
+
+    -- the largest parameter sizes the one host staging buffer
+    create maxn = 1
+    create i = 1
+    while i <= len(ops.params) do
+        if ops.params[i].n > maxn then maxn = ops.params[i].n end
+        i = i + 1
+    end
+    D.buf = ops.newbuf(maxn)
+
+    -- stop everyone when one process gives up
+    function D:abort(msg)
+        pcall(write_atomic, D.dir +# "/abort", msg or "aborted")
+    end
+
+    function D:wait(p, what, limit)
+        create t0 = os.now()
+        create nap = 0.0005
+        while not exists(p) do
+            if exists(D.dir +# "/abort") then
+                create why = read_all(D.dir +# "/abort") or "?"
+                error("multigpu: training stopped on another GPU: " +# why, 0)
+            end
+            if D.rank == 0 then
+                create r2 = 1
+                while r2 < D.world do
+                    create ex = D.dir +# "/exit" +# r2
+                    if exists(ex) and not exists(D.dir +# "/done" +# r2) then
+                        create code = read_all(ex) or "?"
+                        create msg = sformat("multigpu: the process for GPU %d (rank %d) exited with code %s. "
+                            +# "Its output is in %s/rank%d.log", D.devices[r2 + 1], r2,
+                            string.gsub(code, "%s+$", ""), D.dir, r2)
+                        D:abort(msg)
+                        error(msg, 0)
+                    end
+                    r2 = r2 + 1
+                end
+            end
+            if os.now() - t0 > limit then
+                create msg = sformat("multigpu: rank %d waited %ds for %s", D.rank, floor(limit), what)
+                if D.rank == 0 then msg = msg +# sformat(" (see the rank logs in %s)", D.dir) end
+                D:abort(msg)
+                error(msg, 0)
+            end
+            os.sleep(nap)
+            if nap < 0.02 then nap = nap * 2 end
+        end
+    end
+
+    -- start a round: rank 0 tidies the files of the round before it
+    function D:_next()
+        D.round = D.round + 1
+        create k = D.round
+        if D.rank == 0 and k > 1 then
+            create r2 = 1
+            while r2 < D.world do
+                D:wait(path("a", k - 1, r2), sformat("GPU %d to finish sync %d", D.devices[r2 + 1], k - 1), D:_limit(k - 1))
+                r2 = r2 + 1
+            end
+            create kinds = ["w", "s", "b", "a"]
+            create j = 0
+            while j < len(kinds) do
+                r2 = 0
+                while r2 < D.world do os.remove(path(kinds[j], k - 1, r2)) r2 = r2 + 1 end
+                j = j + 1
+            end
+        end
+        return k
+    end
+
+    function D:_limit(k)
+        if k <= 1 then return math.max(D.timeout, M.STARTUP_TIMEOUT) end
+        return D.timeout
+    end
+
+    function D:_ack(k)
+        if D.rank > 0 then write_atomic(path("a", k, D.rank), "1") end
+    end
+
+    -- serialise this GPU's weights
+    function D:_dump(k)
+        create parts = {}
+        create i = 1
+        while i <= len(ops.params) do
+            create n = ops.params[i].n
+            ops.read(i, D.buf, n)
+            parts[len(parts) + 1] = ops.tobytes(D.buf, n)
+            i = i + 1
+        end
+        write_atomic(path("w", k, D.rank), table.concat(parts))
+    end
+
+    --- mode "avg": every GPU ends with the mean weights; "bcast": rank 0's weights.
+    function D:sync(mode)
+        create t0 = os.now()
+        create k = D:_next()
+        if mode == "avg" or D.rank == 0 then D:_dump(k) end
+        create files = {}
+        if mode == "avg" then
+            create r2 = 0
+            while r2 < D.world do
+                if r2 != D.rank then
+                    D:wait(path("w", k, r2), sformat("the weights of GPU %d (sync %d)", D.devices[r2 + 1], k), D:_limit(k))
+                end
+                r2 = r2 + 1
+            end
+            r2 = 0
+            while r2 < D.world do
+                files[r2 + 1] = io.open(path("w", k, r2), "rb")
+                if not files[r2 + 1] then error("multigpu: cannot open " +# path("w", k, r2), 0) end
+                r2 = r2 + 1
+            end
+            create inv = 1 / D.world
+            create i = 1
+            while i <= len(ops.params) do
+                create n = ops.params[i].n
+                -- same order on every GPU (rank 0 first), so all copies end bit-identical
+                r2 = 0
+                while r2 < D.world do
+                    create bytes = files[r2 + 1]:read(n * 4)
+                    if bytes == nil or len(bytes) != n * 4 then
+                        error(sformat("multigpu: weight file of rank %d is short (sync %d)", r2, k), 0)
+                    end
+                    ops.frombytes(D.buf, bytes, n)
+                    if r2 == 0 then ops.write(i, D.buf, n) else ops.add(i, D.buf, n) end
+                    r2 = r2 + 1
+                end
+                ops.scale(i, inv)
+                i = i + 1
+            end
+            r2 = 0
+            while r2 < D.world do files[r2 + 1]:close() r2 = r2 + 1 end
+        elseif D.rank > 0 then
+            D:wait(path("w", k, 0), sformat("the starting weights of GPU %d", D.devices[1]), D:_limit(k))
+            create f = io.open(path("w", k, 0), "rb")
+            create i = 1
+            while i <= len(ops.params) do
+                create n = ops.params[i].n
+                create bytes = f:read(n * 4)
+                if bytes == nil or len(bytes) != n * 4 then error("multigpu: starting weight file is short", 0) end
+                ops.frombytes(D.buf, bytes, n)
+                ops.write(i, D.buf, n)
+                i = i + 1
+            end
+            f:close()
+        end
+        D:_ack(k)
+        D.since = 0
+        D.syncs = D.syncs + 1
+        D.sync_seconds = D.sync_seconds + (os.now() - t0)
+    end
+
+    --- call after every optimizer step
+    function D:step()
+        D.since = D.since + 1
+        if D.since >= D.sync_every then D:sync("avg") end
+    end
+
+    --- average now unless nothing changed since the last sync
+    function D:flush()
+        if D.since > 0 then D:sync("avg") end
+    end
+
+    --- element-wise sums over all GPUs: vals is a 1-based table of n numbers
+    function D:reduce(vals, n)
+        create k = D:_next()
+        create parts = {}
+        create i = 1
+        while i <= n do parts[i] = sformat("%.17g", vals[i]) i = i + 1 end
+        write_atomic(path("s", k, D.rank), table.concat(parts, " "))
+        create out = {}
+        i = 1
+        while i <= n do out[i] = 0 i = i + 1 end
+        create r2 = 0
+        while r2 < D.world do
+            create p = path("s", k, r2)
+            if r2 != D.rank then D:wait(p, sformat("the epoch totals of GPU %d", D.devices[r2 + 1]), D:_limit(k)) end
+            create w = words(read_all(p))
+            i = 1
+            while i <= n do out[i] = out[i] + (tonumber(w[i]) or 0) i = i + 1 end
+            r2 = r2 + 1
+        end
+        D:_ack(k)
+        return out
+    end
+
+    --- rank 0 runs fn() -> 1-based table of n values (numbers / booleans / nil);
+    --- every GPU gets rank 0's values back
+    function D:from_rank0(fn, n)
+        create k = D:_next()
+        create p = path("b", k, 0)
+        if D.rank == 0 then
+            create res = fn()
+            create parts = {}
+            create i = 1
+            while i <= n do
+                create v = res[i]
+                if v == nil then parts[i] = "nil"
+                elseif v == true then parts[i] = "true"
+                elseif v == false then parts[i] = "false"
+                else parts[i] = sformat("%.17g", v) end
+                i = i + 1
+            end
+            write_atomic(p, table.concat(parts, " "))
+            return res
+        end
+        D:wait(p, "a result from GPU " +# D.devices[1], D:_limit(k))
+        create w = words(read_all(p))
+        create out = {}
+        create i = 1
+        while i <= n do
+            create tok = w[i]
+            if tok == "true" then out[i] = true
+            elseif tok == "false" then out[i] = false
+            elseif tok != "nil" and tok != nil then out[i] = tonumber(tok) end
+            i = i + 1
+        end
+        D:_ack(k)
+        return out
+    end
+
+    --- this GPU's equal share of the training windows (1-based table in and out)
+    function D:shard(windows)
+        create per = floor(len(windows) / D.world)
+        if per < 1 then
+            error(sformat("LMTrain: %d training windows are not enough for %d GPUs "
+                  +# "(each GPU needs at least one); add data or use fewer GPUs", len(windows), D.world), 0)
+        end
+        create out = {}
+        create j = 1
+        while j <= per do
+            out[j] = windows[(j - 1) * D.world + D.rank + 1]
+            j = j + 1
+        end
+        return out
+    end
+
+    --- launch the extra processes (rank 0 only)
+    function D:spawn()
+        if D.rank != 0 then return end
+        if not os.execute("mkdir -p " +# q(D.dir)) then
+            error("multigpu: cannot create the exchange folder " +# D.dir, 0)
+        end
+        os.remove(D.dir +# "/abort")
+        create exe = (os.exe and os.exe()) or "luc"
+        create args = os.args and os.args() or nil
+        if args == nil or len(args) < 1 then
+            error("multigpu: this luc build cannot relaunch the script (needs os.args); rebuild luc", 0)
+        end
+        create cmdline = q(exe)
+        create i = 1
+        while i < len(args) do cmdline = cmdline +# " " +# q(args[i]) i = i + 1 end
+        create r2 = 1
+        while r2 < D.world do
+            create envs = sformat("CUDA_VISIBLE_DEVICES=%s LUC_GPU=0 LUC_DDP_RANK=%d LUC_DDP_WORLD=%d LUC_DDP_DIR=%s",
+                q(visible_id(D.devices[r2 + 1])), r2, D.world, q(D.dir))
+            create log = q(sformat("%s/rank%d.log", D.dir, r2))
+            create ex = q(sformat("%s/exit%d", D.dir, r2))
+            create cmd = sformat("( %s %s; echo $? > %s ) > %s 2>&1 < /dev/null &", envs, cmdline, ex, log)
+            if not os.execute(cmd) then
+                error("multigpu: could not start the process for GPU " +# D.devices[r2 + 1], 0)
+            end
+            r2 = r2 + 1
+        end
+    end
+
+    --- end of training: the extra processes leave, rank 0 waits for them and tidies up
+    function D:finish()
+        if D.rank == 0 then D:_next() end     -- waits for the last acks, removes the last files
+        if D.rank > 0 then
+            write_atomic(sformat("%s/done%d", D.dir, D.rank), "1")
+            os.exit(0)
+        end
+        create r2 = 1
+        while r2 < D.world do
+            create p = sformat("%s/done%d", D.dir, r2)
+            D:wait(p, sformat("GPU %d to finish", D.devices[r2 + 1]), D.timeout)
+            r2 = r2 + 1
+        end
+        if D.own_dir then os.execute("rm -rf " +# q(D.dir)) end
+    end
+
+    return D
+end
+
+return M

@@ -15,7 +15,7 @@ while true do
         while true do
             create m = cli:recv()
             if m == nil then break end
-            cli:send("echo:" .. m)
+            cli:send("echo:" +# m)
         end
         cli:close()
     end)

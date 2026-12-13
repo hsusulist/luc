@@ -4,8 +4,7 @@
 -- Discord: /daily (once per day), /top (leaderboard pages), /remind in:10m text:stretch
 import discord("bot")
 
-bot.token("TOKEN_HERE")
-bot.run()
+bot:run("TOKEN_HERE")
 
 bot.slash.new({ "name": "daily", "description": "claim 100 coins (once a day)" })
 bot.slash.new({ "name": "top", "description": "coin leaderboard" })
@@ -19,12 +18,12 @@ task.spawn(function()
         bot.slash.slash("daily")
         create id = bot.who()
         create today = os.date("%Y-%m-%d")
-        if bot.store.get("daily:" .. id) == today then
+        if bot.store.get("daily:" +# id) == today then
             bot.slash.reply("Already claimed today.", true)
         else
-            bot.store.set("daily:" .. id, today)
-            create total = bot.store.add("coins:" .. id, 100)
-            bot.slash.reply("+100 coins, you have " .. tostring(total))
+            bot.store.set("daily:" +# id, today)
+            create total = bot.store.add("coins:" +# id, 100)
+            bot.slash.reply("+100 coins, you have " +# tostring(total))
         end
     end
 end)
@@ -41,7 +40,7 @@ task.spawn(function()
         create pages = []
         create text = ""
         repeat r, i in rows do
-            text = text .. tostring(i + 1) .. ". <@" .. r.id .. ">  " .. tostring(r.coins) .. "\n"
+            text = text +# tostring(i + 1) +# ". <@" +# r.id +# ">  " +# tostring(r.coins) +# "\n"
             if (i + 1) % 5 == 0 or i == rows:len() - 1 then
                 pages:append({ "title": "Top coins", "description": text })
                 text = ""
@@ -65,8 +64,8 @@ task.spawn(function()
         else
             create text = bot.slash.get("text")
             create who = bot.who()
-            bot.slash.reply("OK, in " .. bot.slash.get("in"))
-            bot.after(secs, function() bot.dm(who, "Reminder: " .. text) end)
+            bot.slash.reply("OK, in " +# bot.slash.get("in"))
+            bot.after(secs, function() bot.dm(who, "Reminder: " +# text) end)
         end
     end
 end)

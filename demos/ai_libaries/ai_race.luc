@@ -1,0 +1,126 @@
+-- An AI learns to drive around a race track by itself (reinforcement learning).
+--   luc "demos/ai_libaries/ai_race.luc"          (needs: luc install -p window, luc install -p ai)
+--
+-- You only describe the game: what the car can do (actions), what it sees (observe),
+-- and what happens each frame (step -> reward, done). ai.rl does the learning.
+-- Every 10th episode is drawn so you can watch it improve; the rest run at full speed.
+-- When it drives well it is saved to race_agent.rl and keeps driving.  ESC = quit.
+import window
+import ai
+
+create WW, WH = 900, 560
+create CX, CY = 450, 280
+create OUT_RX, OUT_RY = 420, 255     -- outer edge of the track (ellipse)
+create IN_RX, IN_RY  = 260, 115      -- inner edge
+create SPEED, TURN = 5, 0.09         -- pixels and radians per frame
+create RAYS = { "count": 5, "spread": 140, "range": 160 }
+
+create car = { "x": 0, "y": 0, "angle": 0, "progress": 0, "last": 0, "laps": 0 }
+
+create function px(v) return math.floor(v + 0.5) end
+
+-- true where the car must not go (off the grey ring)
+create function wall(x, y)
+    create ox, oy = (x - CX) / OUT_RX, (y - CY) / OUT_RY
+    if ox * ox + oy * oy > 1 then return true end
+    create ix, iy = (x - CX) / IN_RX, (y - CY) / IN_RY
+    return ix * ix + iy * iy < 1
+end
+
+-- how far around the track a point is (radians)
+create function track_angle(x, y)
+    return math.atan2((y - CY) / OUT_RY, (x - CX) / OUT_RX)
+end
+
+create function draw_track()
+    window.clear("#1b5e20")
+    window.ellipse(CX, CY, OUT_RX, OUT_RY, "#555b66")
+    window.ellipse(CX, CY, IN_RX, IN_RY, "#1b5e20")
+    window.line(CX, CY - OUT_RY, CX, CY - IN_RY, "white")          -- start line
+end
+
+create function draw_car()
+    create rs = ai.rl.rays(car.x, car.y, car.angle, wall, RAYS)
+    create spread = RAYS.spread * math.pi / 180
+    create i = 0
+    while i < len(rs) do
+        create a = car.angle - spread / 2 + spread * i / (RAYS.count - 1)
+        create d = rs[i] * RAYS.range
+        window.line(px(car.x), px(car.y), px(car.x + math.cos(a) * d), px(car.y + math.sin(a) * d), "yellow")
+        i += 1
+    end
+    create c, s = math.cos(car.angle), math.sin(car.angle)
+    window.triangle(car.x + c * 14, car.y + s * 14,
+                    car.x - c * 9 - s * 8, car.y - s * 9 + c * 8,
+                    car.x - c * 9 + s * 8, car.y - s * 9 - c * 8, "red")
+end
+
+create game = ai.rl.env({
+    "actions": ["left", "straight", "right"],
+
+    "reset": function()
+        car.x, car.y = CX, CY - (OUT_RY + IN_RY) / 2
+        car.angle = 0
+        car.progress, car.laps = 0, 0
+        car.last = track_angle(car.x, car.y)
+    end,
+
+    -- what the AI sees: 5 distance sensors, each 0 (wall right here) .. 1 (clear)
+    "observe": function()
+        return ai.rl.rays(car.x, car.y, car.angle, wall, RAYS)
+    end,
+
+    "step": function(action)
+        if action == "left" then car.angle -= TURN
+        elseif action == "right" then car.angle += TURN end
+        car.x += math.cos(car.angle) * SPEED
+        car.y += math.sin(car.angle) * SPEED
+        if wall(car.x, car.y) then return -10, true end             -- crashed: round over
+        -- reward = how far around the track we got this frame (backwards is negative)
+        create a = track_angle(car.x, car.y)
+        create d = a - car.last
+        if d > math.pi then d -= 2 * math.pi end
+        if d < -math.pi then d += 2 * math.pi end
+        car.last = a
+        car.progress += d
+        if car.progress >= 2 * math.pi * (car.laps + 1) then
+            car.laps += 1
+            return 10, car.laps >= 3                                 -- 3 laps = perfect round
+        end
+        return d * 20, false
+    end,
+
+    -- drawn episodes (and play) call this every frame
+    "draw": function(info)
+        draw_track()
+        draw_car()
+        create mode = info.training and "learning" or "driving"
+        window.text(string.format("%s | episode %d | laps %d | reward %.1f", mode, info.episode, car.laps, info.reward),
+                    12, 10, "white", 18)
+        if window.key_pressed("escape") then window.quit() end
+        window.update()
+    end,
+
+    -- after every episode: keep the window alive while the fast episodes run
+    "progress": function(info)
+        if info.episode % 10 == 0 then return end
+        window.clear("#10131f")
+        window.text(string.format("learning...  episode %d   average reward %.1f   best %.1f",
+                    info.episode, info.average, info.best), 30, px(WH / 2 - 10), "white", 22)
+        window.text("every 10th episode is shown", 30, px(WH / 2 + 24), "silver", 16)
+        if window.key_pressed("escape") then window.quit() end
+        window.update()
+    end,
+
+    "running": function() return window.running() end
+})
+
+window.start("LUC AI race", WW, WH)
+
+create agent = ai.rl.agent(game, { "hidden": [32, 32], "max_steps": 1500, "epsilon_steps": 15000, "learn_start": 500 })
+agent:train({ "episodes": 300, "stop_at": 60 })    -- stop early once the last 20 rounds average 60+
+agent:save("race_agent.rl")
+print("saved race_agent.rl  (ai.rl.load(\"race_agent.rl\", game) to reuse it)")
+
+agent:play({ "episodes": 0 })                      -- drive until the window is closed
+window.close()

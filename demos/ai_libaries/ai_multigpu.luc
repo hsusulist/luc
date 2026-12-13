@@ -1,0 +1,21 @@
+-- Train lanternl on several GPUs at once (Linux + NVIDIA, lucTL built: bash cuda/build_kaggle.sh)
+--   ./luc demos/ai_libaries/ai_multigpu.luc
+-- Kaggle "GPU T4 x2" gives two GPUs. Every GPU trains on its own share of the text;
+-- the weights are averaged every sync_every steps, so you end with ONE model.
+import ai
+
+create text = "hello world, this is luc ai training on more than one gpu! "
+create i = 0
+while i < 6 do text = text +# text i = i + 1 end
+
+create model = ai.LMTrain({
+    "data": text,
+    "backend": "gpu",
+    "gpus": 2,            -- GPUs 0 and 1 (or a list: [0, 1])
+    "sync_every": 4,      -- average the weights every 4 steps
+    "epochs": 30,
+    "batch_size": 16      -- per GPU
+})
+model:run()
+-- only the first GPU's process gets here
+print(model:generate("hello", 40))

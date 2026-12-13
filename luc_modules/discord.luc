@@ -13,6 +13,8 @@
 --   bot.slash.defer()  ...slow work...  bot.slash.reply("done")                   -- commands > 3 s
 --   bot.modal.show("id", "Title", [{ "id": "a", "label": "A" }])  vals = bot.modal.wait("id")
 --   cmd = bot.prefix("!")  bot.args()  bot.arg(1)                                  -- "!ban @x spam"
+--   text = bot.msg.wait()  bot.msg.is("hi")  bot.msg.has("bro", "general")          -- any message
+--   bot.allowed("general", "chat", create.function( if bot.msg.is("hi") then bot.msg.send("yo") end ))
 --   if bot.guard({ "perm": "ban", "cooldown": 5 }) then bot.user.ban(bot.arg(1), "spam") end
 --   bot.msg.react("👍")  bot.msg.reply("ok")  bot.msg.pin()  bot.msg.thread("topic")
 --   bot.msg.file("pic.png", "#general", "caption")   bot.msg.reaction()   bot.msg.edited()
@@ -38,6 +40,7 @@ create B = {
     "pending": [], "cur": nil,
     "paused": false, "running": false, "on": true,
     "evq": [], "voice": {}, "cd": {}, "presence": nil, "err": nil,
+    "amsg": nil, "aseen": {},
     "blocked": 0, "sendlog": {},
 }
 
@@ -56,7 +59,7 @@ create function unself(a, b, c)
 end
 
 create function auth()
-    return "Authorization: Bot " .. B.token .. "\r\nUser-Agent: DiscordBot (luc, 0.2.0-beta-1)"
+    return "Authorization: Bot " +# B.token +# "\r\nUser-Agent: DiscordBot (luc, 0.2.0-beta-2)"
 end
 
 -- Rate limits. Discord allows about 5 messages per 5 seconds in one channel and
@@ -113,9 +116,9 @@ end
 -- Returns body, code. On any >= 400 the API message is kept for bot.lasterror().
 -- A string body is sent as-is (raw JSON); tables are json.encode'd.
 create function rest_raw(method, path, payload, ctype, extra)
-    create url = API .. path
+    create url = API +# path
     create hdr = auth()
-    if extra != nil then hdr = hdr .. "\r\n" .. extra end
+    if extra != nil then hdr = hdr +# "\r\n" +# extra end
     create tries = 0
     create r = nil
     create code = 0
@@ -139,7 +142,7 @@ create function rest_raw(method, path, payload, ctype, extra)
             end
             if wait > 30 then
                 -- a ban-length wait (Cloudflare): do not sleep on it, report it
-                B.err = "rate limited for " .. tostring(math.floor(wait)) .. "s (429)"
+                B.err = "rate limited for " +# tostring(math.floor(wait)) +# "s (429)"
                 return r, code
             end
             task.wait(wait + 0.05)
@@ -152,9 +155,9 @@ create function rest_raw(method, path, payload, ctype, extra)
     if r != nil and type(code) == "number" and code >= 400 then
         create ok2, t2 = pcall(function() return json.decode(r) end)
         if ok2 and type(t2) == "table" and t2.message != nil then
-            B.err = tostring(t2.message) .. " (" .. tostring(code) .. ")"
+            B.err = tostring(t2.message) +# " (" +# tostring(code) +# ")"
         else
-            B.err = "http " .. tostring(code)
+            B.err = "http " +# tostring(code)
         end
     elseif r != nil then
         B.err = nil
@@ -189,9 +192,9 @@ create function urlenc(s)
         create c = string.sub(s, i, i)
         create b = string.byte(s, i)
         if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or c == "-" or c == "_" or c == "." or c == "~" then
-            out = out .. c
+            out = out +# c
         else
-            out = out .. "%" .. string.tohex(c)
+            out = out +# "%" +# string.tohex(c)
         end
         i = i + 1
     end
@@ -200,12 +203,12 @@ end
 
 create function reason_hdr(reason)
     if reason == nil then return nil end
-    return "X-Audit-Log-Reason: " .. urlenc(string.sub(tostring(reason), 1, 100))
+    return "X-Audit-Log-Reason: " +# urlenc(string.sub(tostring(reason), 1, 100))
 end
 
 create function gw_send(t)
     create s = json.encode(t)
-    if os.getenv("LUC_WSDEBUG") != nil then print("discord> " .. s) end
+    if os.getenv("LUC_WSDEBUG") != nil then print("discord> " +# s) end
     B.ws:send(s)
 end
 
@@ -235,14 +238,14 @@ create function flush_pending()
     if B.app == nil then return end
     create keep = []
     repeat p, i in B.pending do
-        create path = "/applications/" .. B.app .. "/commands"
+        create path = "/applications/" +# B.app +# "/commands"
         if p.scope == "guild" and p.guild != nil then
-            path = "/applications/" .. B.app .. "/guilds/" .. p.guild .. "/commands"
+            path = "/applications/" +# B.app +# "/guilds/" +# p.guild +# "/commands"
         end
         create r, code = rest("POST", path, p.b)
         if code == 429 then keep:append(p)
         elseif code != 200 and code != 201 then
-            bot.debug.slash_error = tostring(p.b.name) .. ": " .. tostring(B.err or code)
+            bot.debug.slash_error = tostring(p.b.name) +# ": " +# tostring(B.err or code)
         end
     end
     B.pending = keep
@@ -260,7 +263,7 @@ create function interaction_send(data, kind)
     create r = nil
     create code = 0
     if cur.replied then
-        r, code = rest("POST", "/webhooks/" .. tostring(app) .. "/" .. cur.itoken, data)
+        r, code = rest("POST", "/webhooks/" +# tostring(app) +# "/" +# cur.itoken, data)
         if r == nil then return nil, code end
         if type(code) == "number" and code >= 200 and code < 300 then
             create ok, t = pcall(function() return json.decode(r) end)
@@ -271,14 +274,14 @@ create function interaction_send(data, kind)
     end
     if cur.deferred then
         data.flags = nil   -- editing the "thinking" message: privacy was fixed at defer time
-        r, code = rest("PATCH", "/webhooks/" .. tostring(app) .. "/" .. cur.itoken .. "/messages/@original", data)
+        r, code = rest("PATCH", "/webhooks/" +# tostring(app) +# "/" +# cur.itoken +# "/messages/@original", data)
         cur.replied = true
         if r == nil then return nil, code end
         if code == 200 then return true end
         return nil, B.err or r
     end
     r, code = rest("POST",
-        "/interactions/" .. cur.iid .. "/" .. cur.itoken .. "/callback",
+        "/interactions/" +# cur.iid +# "/" +# cur.itoken +# "/callback",
         { "type": kind or 4, "data": data })
     if r == nil then return nil, code end
     if code == 204 or code == 200 then
@@ -310,7 +313,7 @@ end
 -- newest-first history page for one channel (REST, non-blocking)
 create function fetch_history(cid, limit)
     if limit == nil then limit = 20 end
-    create r, code = rest("GET", "/channels/" .. cid .. "/messages?limit=" .. tostring(limit), nil)
+    create r, code = rest("GET", "/channels/" +# cid +# "/messages?limit=" +# tostring(limit), nil)
     if r == nil then return nil, code end
     if code != 200 then return nil, r end
     return json.decode(r)
@@ -446,7 +449,7 @@ create function role_id(guild, want)
 end
 
 create function fetch_roles(guild, uid)
-    create r, code = rest("GET", "/guilds/" .. guild .. "/members/" .. uid, nil)
+    create r, code = rest("GET", "/guilds/" +# guild +# "/members/" +# uid, nil)
     if r == nil or code != 200 then return nil end
     create t = json.decode(r)
     return t.roles
@@ -465,7 +468,7 @@ create function split_words(s)
                 cur = ""
             end
         else
-            cur = cur .. c
+            cur = cur +# c
         end
         i = i + 1
     end
@@ -514,7 +517,7 @@ create function flatten_opts(list, out)
             if o.options != nil then
                 repeat p, j in o.options do
                     if p.type == 1 then
-                        sub = sub .. " " .. p.name
+                        sub = sub +# " " +# p.name
                         if p.options != nil then
                             repeat q, k in p.options do
                                 out[q.name] = q.value
@@ -548,7 +551,7 @@ end
 create function send_beat()
     create s = "{\"op\":1,\"d\":null}"
     if B.seq != nil then s = json.encode({ "op": 1, "d": B.seq }) end
-    if os.getenv("LUC_WSDEBUG") != nil then print("discord> " .. s) end
+    if os.getenv("LUC_WSDEBUG") != nil then print("discord> " +# s) end
     B.ws:send(s)
 end
 
@@ -578,7 +581,7 @@ create function handle_packet(m)
     create ok, t = pcall(function() return json.decode(m) end)
     if not ok then
         if os.getenv("LUC_WSDEBUG") != nil then
-            print("discord: bad packet skipped (" .. tostring(t) .. "): " .. string.sub(m, 1, 160))
+            print("discord: bad packet skipped (" +# tostring(t) +# "): " +# string.sub(m, 1, 160))
         end
         return
     end
@@ -772,7 +775,7 @@ create function handle_packet(m)
         if d.emoji != nil then
             emoji = d.emoji.name
             if d.emoji.id != nil and d.emoji.name != nil then
-                emoji = d.emoji.name .. ":" .. d.emoji.id
+                emoji = d.emoji.name +# ":" +# d.emoji.id
             end
         end
         create rname = nil
@@ -908,7 +911,7 @@ create function pump()
             -- gateway dropped the connection: drop it here,
             -- reconnect() (backoff) runs on the next pass; queued events kept
             if os.getenv("LUC_WSDEBUG") != nil then
-                print("discord: connection lost (" .. tostring(e) .. "), reconnecting...")
+                print("discord: connection lost (" +# tostring(e) +# "), reconnecting...")
             end
             if B.ws != nil then pcall(function() B.ws:close() end) end
             B.ws = nil
@@ -974,33 +977,30 @@ create function connect_gw()
 end
 
 -- ---- public surface (dot and colon forms both work) ----
-bot.token = function(a, b)
-    create t = a
-    if t == bot then t = b end
-    if t != nil and type(t) == "table" then t = t.token end
-    -- tokens are often pasted with stray spaces/newlines: trim them,
-    -- a single stray byte fails both REST (401) and gateway (no READY)
-    if t != nil and type(t) == "string" then t = string.trim(t) end
-    B.token = t
-    return { "token": t }
-end
-
+-- bot:run("TOKEN") or bot:run(var) starts the bot.
+-- bot:run() with no token reads the DISCORD_TOKEN environment variable.
 bot.run = function(a, b)
     if a == bot then a, b = b, nil end
     if b != nil then
         return nil, "bot:run takes only a token - it starts the bot, no do-block"
     end
     create tok = a
-    if tok != nil and type(tok) == "table" then tok = tok.token end
-    if tok == nil then tok = B.token end
-    B.token = tok
-    if B.token == nil then return nil, "no token (bot.token first)" end
+    if tok == nil or tok == "" then tok = os.getenv("DISCORD_TOKEN") end
+    if tok == nil or tok == "" then
+        error("bot:run: no token - use bot:run(\"YOUR_TOKEN\") or set DISCORD_TOKEN", 2)
+    end
+    if type(tok) != "string" then
+        error("bot:run: the token must be a string, got " +# type(tok), 2)
+    end
+    -- tokens are often pasted with stray spaces/newlines: trim them,
+    -- a single stray byte fails both REST (401) and gateway (no READY)
+    B.token = string.trim(tok)
     B.running = true
     B.paused = false
     create ok, why = connect_gw()
     if not ok then
         B.running = false
-        error("cannot reach gateway (" .. tostring(why) .. ")")
+        error("cannot reach gateway (" +# tostring(why) +# ")")
     end
     create t0 = os.clock()
     while B.session == nil do
@@ -1034,7 +1034,7 @@ bot.prefix = function(a, b)
             B.cur = { "kind": "channel", "channel": ev.channel,
                       "guild": ev.guild, "author": ev.author,
                       "uid": ev.uid, "mid": ev.mid, "roles": ev.roles,
-                      "cmd": word, "args": argstr }
+                      "cmd": word, "args": argstr, "text": c }
             return word
         end
         B.msgq:append(ev)
@@ -1067,6 +1067,142 @@ bot.user.name = function(a, b)
 end
 
 bot.msg = {}
+
+-- any message watcher: blocks until someone (not this bot) sends a
+-- message, returns (text, author). Takes EVERY message, prefix ones too,
+-- so use either this loop or bot.prefix, not both at once.
+bot.msg.wait = function(a)
+    while true do
+        create ev = wait_ev(B.msgq)
+        create c = ev.content
+        if c != nil and ev.uid != bot.debug.id then
+            create first = c
+            create sp = string.find(c, " ")
+            if sp != nil then first = string.sub(c, 1, sp - 1) end
+            B.cur = { "kind": "channel", "channel": ev.channel,
+                      "guild": ev.guild, "author": ev.author,
+                      "uid": ev.uid, "mid": ev.mid, "roles": ev.roles,
+                      "cmd": "msg", "args": c, "text": c }
+            return c, ev.author
+        end
+        task.wait(0.01)
+    end
+end
+
+-- full text of the message being handled ("" when none)
+bot.msg.text = function(a)
+    if B.cur == nil or B.cur.text == nil then return "" end
+    return B.cur.text
+end
+
+-- lowercase, punctuation -> spaces, single spaces, padded: " a b c "
+create function norm_words(s)
+    create t = string.lower(tostring(s))
+    t = string.gsub(t, "%p", " ")
+    t = string.gsub(t, "%s+", " ")
+    return " " +# string.trim(t) +# " "
+end
+
+-- the channel list given after the text: nothing or "" = every channel.
+-- Items can be "general", "#general", an id, or a list of those.
+create function chan_list(xs)
+    create out = []
+    repeat x, i in xs do
+        if type(x) == "list" then
+            repeat y, j in x do out:append(y) end
+        elseif x != nil then
+            out:append(x)
+        end
+    end
+    return out
+end
+create function chan_ok(cid, chans)
+    if chans:len() == 0 then return true end
+    repeat c, i in chans do
+        if c == "" or c == "*" then return true end
+        create id = resolve_channel(c)
+        if id != nil and tostring(id) == tostring(cid) then return true end
+        if B.channels[cid] != nil then
+            create nm = c
+            if type(nm) == "string" and string.sub(nm, 1, 1) == "#" then nm = string.sub(nm, 2) end
+            if B.channels[cid].name == nm then return true end
+        end
+    end
+    return false
+end
+create function cur_in(chans)
+    if B.cur == nil then return false end
+    return chan_ok(B.cur.channel, chans)
+end
+
+-- is("hi") -> true when the message is exactly "hi" (same case; spaces
+-- around it ignored). One text per call; for more use or:
+--   bot.msg.is("hi") or bot.msg.is("hello")
+-- is("hi", "general", "chat") -> only counts in those channels ("" = all).
+bot.msg.is = function(a, b, c, d, e, f, g, h)
+    if a == bot.msg then a, b, c, d, e, f, g, h = b, c, d, e, f, g, h, nil end
+    if a == nil then return false end
+    if not cur_in(chan_list([b, c, d, e, f, g, h])) then return false end
+    return string.trim(bot.msg.text()) == tostring(a)
+end
+
+-- has("bro") -> true when the message contains the WORD bro (not "brother").
+-- Ignores case and punctuation: "Hi BRO!" has "bro". A phrase works too:
+-- has("đi chơi"). One word/phrase per call; more with or.
+-- has("bro", "general") -> only counts in those channels ("" = all).
+bot.msg.has = function(a, b, c, d, e, f, g, h)
+    if a == bot.msg then a, b, c, d, e, f, g, h = b, c, d, e, f, g, h, nil end
+    if a == nil then return false end
+    if not cur_in(chan_list([b, c, d, e, f, g, h])) then return false end
+    create w = norm_words(a)
+    if w == "  " then return false end
+    return string.contains(norm_words(bot.msg.text()), w)
+end
+
+-- allowed("general", "chat", create.function( ... )): takes the next message;
+-- when it is in one of those channels ("" or none = all) the function runs
+-- with it as the current message, so is/has/send/reply inside work on it.
+-- Several allowed(...) in one loop share the same message, each for its own
+-- channels. Returns true when the function ran.
+bot.allowed = function(a, b, c, d, e, f, g, h, i2)
+    create all = { "1": a, "2": b, "3": c, "4": d, "5": e, "6": f, "7": g, "8": h, "9": i2 }
+    create fn = nil
+    create chans = []
+    repeat k in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] do
+        create x = all[k]
+        if x != nil and x != bot then
+            if type(x) == "function" then fn = x
+            elseif type(x) == "list" then
+                repeat y, j in x do chans:append(y) end
+            else chans:append(x) end
+        end
+    end
+    if fn == nil then error("bot.allowed needs a function: bot.allowed(\"general\", create.function( ... ))") end
+    -- same channel list twice on one message = the loop came round again
+    create key = ""
+    repeat ch, j in chans do key = key +# tostring(ch) +# "\1" end
+    if B.amsg == nil or B.aseen[key] then
+        while true do
+            create ev = wait_ev(B.msgq)
+            if ev.content != nil and ev.uid != bot.debug.id then
+                B.amsg = ev
+                B.aseen = {}
+                break
+            end
+            task.wait(0.01)
+        end
+    end
+    B.aseen[key] = true
+    create ev = B.amsg
+    B.cur = { "kind": "channel", "channel": ev.channel,
+              "guild": ev.guild, "author": ev.author,
+              "uid": ev.uid, "mid": ev.mid, "roles": ev.roles,
+              "cmd": "msg", "args": ev.content, "text": ev.content }
+    if not chan_ok(ev.channel, chans) then return false end
+    fn(ev.content, ev.author)
+    return true
+end
+
 bot.msg.send = function(a, b, c)
     if a == bot.msg then a, b, c = b, c, nil end
     create channel = nil
@@ -1093,7 +1229,7 @@ bot.msg.send = function(a, b, c)
         if cid == nil then return nil, "unknown channel" end
         channel = cid
     end
-    create r, code = rest("POST", "/channels/" .. channel .. "/messages", { "content": text })
+    create r, code = rest("POST", "/channels/" +# channel +# "/messages", { "content": text })
     if r == nil then return nil, code end
     if code == 200 or code == 201 then
         create t = json.decode(r)
@@ -1117,14 +1253,14 @@ bot.msg.dm = function(a, b, c)
 end
 bot.msg.edit = function(a, b, c, d)
     if a == bot.msg then a, b, c, d = b, c, d, nil end
-    create r, code = rest("PATCH", "/channels/" .. a .. "/messages/" .. b, { "content": c })
+    create r, code = rest("PATCH", "/channels/" +# a +# "/messages/" +# b, { "content": c })
     if r == nil then return nil, code end
     if code == 200 then return true end
     return nil, r
 end
 bot.msg.delete = function(a, b, c)
     if a == bot.msg then a, b = b, c end
-    create r, code = rest("DELETE", "/channels/" .. a .. "/messages/" .. b, nil)
+    create r, code = rest("DELETE", "/channels/" +# a +# "/messages/" +# b, nil)
     if r == nil then return nil, code end
     if code == 204 then return true end
     return nil, r
@@ -1392,7 +1528,7 @@ bot.embed.send = function(a, b, c)
     if channel == nil then return nil, "no channel in context" end
     create cid = resolve_channel(channel)
     if cid == nil then return nil, "unknown channel" end
-    create r, code = rest("POST", "/channels/" .. cid .. "/messages", payload)
+    create r, code = rest("POST", "/channels/" +# cid +# "/messages", payload)
     if r == nil then return nil, code end
     if code == 200 or code == 201 then
         create t = json.decode(r)
@@ -1650,14 +1786,14 @@ end
 bot.slash.delete = function(a, b, c)
     if a == bot.slash then a, b, c = b, c, nil end
     if B.app == nil then return nil, "not connected yet" end
-    create path = "/applications/" .. B.app .. "/commands"
-    if b == "guild" and c != nil then path = "/applications/" .. B.app .. "/guilds/" .. c .. "/commands" end
+    create path = "/applications/" +# B.app +# "/commands"
+    if b == "guild" and c != nil then path = "/applications/" +# B.app +# "/guilds/" +# c +# "/commands" end
     create r, code = rest("GET", path, nil)
     if r == nil or code != 200 then return nil, B.err or code end
     create list = json.decode(r)
     repeat cmd, i in list do
         if cmd.name == a then
-            return ok_call(rest("DELETE", path .. "/" .. cmd.id, nil))
+            return ok_call(rest("DELETE", path +# "/" +# cmd.id, nil))
         end
     end
     return nil, "no such command"
@@ -1736,7 +1872,7 @@ bot.slash.defer = function(a, b)
     end
     create kind = 5
     if cur.comp then kind = 6 end
-    create r, code = rest("POST", "/interactions/" .. cur.iid .. "/" .. cur.itoken .. "/callback",
+    create r, code = rest("POST", "/interactions/" +# cur.iid +# "/" +# cur.itoken +# "/callback",
         { "type": kind, "data": data })
     if r == nil then return nil, code end
     if code == 204 or code == 200 then
@@ -1753,7 +1889,7 @@ bot.slash.edit = function(a, b)
     if cur == nil or cur.kind != "int" then return nil, "no interaction" end
     if not cur.replied and not cur.deferred then return interaction_send(reply_data(a)) end
     create app = cur.app or B.app
-    create r, code = rest("PATCH", "/webhooks/" .. tostring(app) .. "/" .. cur.itoken .. "/messages/@original", reply_data(a))
+    create r, code = rest("PATCH", "/webhooks/" +# tostring(app) +# "/" +# cur.itoken +# "/messages/@original", reply_data(a))
     return ok_call(r, code)
 end
 
@@ -1939,7 +2075,7 @@ bot.msg.react = function(a, b, c, d)
         emoji = c
     end
     if ch == nil or mid == nil or emoji == nil then return nil, "need channel, message id and emoji" end
-    return ok_call(rest("PUT", "/channels/" .. ch .. "/messages/" .. mid .. "/reactions/" .. urlenc(emoji) .. "/@me", nil))
+    return ok_call(rest("PUT", "/channels/" +# ch +# "/messages/" +# mid +# "/reactions/" +# urlenc(emoji) +# "/@me", nil))
 end
 
 -- remove the bot's own reaction, or another user's: unreact(ch, id, emoji, user?)
@@ -1957,7 +2093,7 @@ bot.msg.unreact = function(a, b, c, d, e)
     if ch == nil or mid == nil or emoji == nil then return nil, "need channel, message id and emoji" end
     create target = "@me"
     if who != nil then target = parse_user(who) or who end
-    return ok_call(rest("DELETE", "/channels/" .. ch .. "/messages/" .. mid .. "/reactions/" .. urlenc(emoji) .. "/" .. target, nil))
+    return ok_call(rest("DELETE", "/channels/" +# ch +# "/messages/" +# mid +# "/reactions/" +# urlenc(emoji) +# "/" +# target, nil))
 end
 
 -- who reacted with this emoji: names list (first 100)
@@ -1972,7 +2108,7 @@ bot.msg.reactions = function(a, b, c, d)
         emoji = c
     end
     if ch == nil or mid == nil or emoji == nil then return nil, "need channel, message id and emoji" end
-    create r, code = rest("GET", "/channels/" .. ch .. "/messages/" .. mid .. "/reactions/" .. urlenc(emoji) .. "?limit=100", nil)
+    create r, code = rest("GET", "/channels/" +# ch +# "/messages/" +# mid +# "/reactions/" +# urlenc(emoji) +# "?limit=100", nil)
     if r == nil or code != 200 then return nil, B.err or code end
     create out = []
     repeat u, i in json.decode(r) do
@@ -1999,7 +2135,7 @@ bot.user.kick = function(a, b, c, d)
     if a == bot.user then a, b, c = b, c, d end
     create uid, g, err = mod_prep(a, c)
     if uid == nil then return nil, err end
-    return ok_call(rest("DELETE", "/guilds/" .. g .. "/members/" .. uid, nil, reason_hdr(b)))
+    return ok_call(rest("DELETE", "/guilds/" +# g +# "/members/" +# uid, nil, reason_hdr(b)))
 end
 
 -- ban(target, reason?, guild?, delete_days?)   delete_days 0-7 of their messages
@@ -2010,7 +2146,7 @@ bot.user.ban = function(a, b, c, d, e)
     create days = tonumber(d) or 0
     if days > 7 then days = 7 end
     if days < 0 then days = 0 end
-    return ok_call(rest("PUT", "/guilds/" .. g .. "/bans/" .. uid,
+    return ok_call(rest("PUT", "/guilds/" +# g +# "/bans/" +# uid,
         { "delete_message_seconds": days * 86400 }, reason_hdr(b)))
 end
 
@@ -2019,7 +2155,7 @@ bot.user.unban = function(a, b, c, d)
     if a == bot.user then a, b, c = b, c, d end
     create uid, g, err = mod_prep(a, c)
     if uid == nil then return nil, err end
-    return ok_call(rest("DELETE", "/guilds/" .. g .. "/bans/" .. uid, nil, reason_hdr(b)))
+    return ok_call(rest("DELETE", "/guilds/" +# g +# "/bans/" +# uid, nil, reason_hdr(b)))
 end
 
 -- timeout(target, seconds, reason?, guild?)   max 28 days
@@ -2030,7 +2166,7 @@ bot.user.timeout = function(a, b, c, d, e)
     create secs = tonumber(b)
     if secs == nil or secs <= 0 then return nil, "need seconds" end
     if secs > 2419200 then secs = 2419200 end
-    return ok_call(rest("PATCH", "/guilds/" .. g .. "/members/" .. uid,
+    return ok_call(rest("PATCH", "/guilds/" +# g +# "/members/" +# uid,
         { "communication_disabled_until": iso_utc(os.time() + secs) }, reason_hdr(c)))
 end
 
@@ -2039,7 +2175,7 @@ bot.user.untimeout = function(a, b, c, d)
     if a == bot.user then a, b, c = b, c, d end
     create uid, g, err = mod_prep(a, c)
     if uid == nil then return nil, err end
-    return ok_call(rest("PATCH", "/guilds/" .. g .. "/members/" .. uid,
+    return ok_call(rest("PATCH", "/guilds/" +# g +# "/members/" +# uid,
         "{\"communication_disabled_until\":null}", reason_hdr(b)))
 end
 
@@ -2050,7 +2186,7 @@ bot.user.addrole = function(a, b, c, d)
     if uid == nil then return nil, err end
     create rid = role_id(g, b)
     if rid == nil then return nil, "need a role" end
-    return ok_call(rest("PUT", "/guilds/" .. g .. "/members/" .. uid .. "/roles/" .. rid, nil))
+    return ok_call(rest("PUT", "/guilds/" +# g +# "/members/" +# uid +# "/roles/" +# rid, nil))
 end
 
 bot.user.removerole = function(a, b, c, d)
@@ -2059,7 +2195,7 @@ bot.user.removerole = function(a, b, c, d)
     if uid == nil then return nil, err end
     create rid = role_id(g, b)
     if rid == nil then return nil, "need a role" end
-    return ok_call(rest("DELETE", "/guilds/" .. g .. "/members/" .. uid .. "/roles/" .. rid, nil))
+    return ok_call(rest("DELETE", "/guilds/" +# g +# "/members/" +# uid +# "/roles/" +# rid, nil))
 end
 
 -- "<@123>" / "123" / known name -> id
@@ -2074,7 +2210,7 @@ bot.user.can = function(a, b, c)
     if a == bot.user then a, b = b, c end
     if a == nil then return false, "need a permission name" end
     create bit = PERMS[string.lower(a)]
-    if bit == nil then return false, "unknown permission " .. a end
+    if bit == nil then return false, "unknown permission " +# a end
     create cur = B.cur
     if b == nil then
         if cur == nil then return false, "no command context" end
@@ -2117,7 +2253,7 @@ bot.cooldown = function(a, b, c)
         if cur.cmd != nil then cmd = tostring(cur.cmd) end
     end
     if b != nil then cmd = tostring(b) end
-    create key = cmd .. ":" .. who
+    create key = cmd +# ":" +# who
     create now = os.time()
     create untilt = B.cd[key]
     if untilt != nil and now < untilt then return false, untilt - now end
@@ -2130,7 +2266,7 @@ bot.need = function(a, b, c)
     if a == bot then a, b = b, c end
     if bot.user.can(a) then return true end
     create text = b
-    if text == nil then text = "you need the " .. tostring(a) .. " permission for that" end
+    if text == nil then text = "you need the " +# tostring(a) +# " permission for that" end
     if B.cur != nil and B.cur.kind == "int" then B.cur.ephemeral = true end
     bot.msg.send(text)
     return false
@@ -2145,7 +2281,7 @@ bot.guard = function(a, b)
         if not bot.user.can(a.perm) then
             if not a.quiet then
                 if B.cur != nil and B.cur.kind == "int" then B.cur.ephemeral = true end
-                bot.msg.send("you need the " .. tostring(a.perm) .. " permission for that")
+                bot.msg.send("you need the " +# tostring(a.perm) +# " permission for that")
             end
             return false
         end
@@ -2155,7 +2291,7 @@ bot.guard = function(a, b)
         if not ok then
             if not a.quiet then
                 if B.cur != nil and B.cur.kind == "int" then B.cur.ephemeral = true end
-                bot.msg.send("slow down, try again in " .. tostring(left) .. "s")
+                bot.msg.send("slow down, try again in " +# tostring(left) +# "s")
             end
             return false
         end
@@ -2185,7 +2321,7 @@ bot.msg.reply = function(a, b, c, d)
     if type(text) == "table" and text._fields != nil then payload = embed_payload(text, nil)
     else payload = { "content": text } end
     payload.message_reference = { "message_id": mid, "fail_if_not_exists": false }
-    create r, code = rest("POST", "/channels/" .. ch .. "/messages", payload)
+    create r, code = rest("POST", "/channels/" +# ch +# "/messages", payload)
     if r == nil then return nil, code end
     if code == 200 or code == 201 then return true, json.decode(r).id end
     return nil, B.err or r
@@ -2197,16 +2333,16 @@ bot.msg.pin = function(a, b, c)
     if a == bot.msg then a, b = b, c end
     create ch, mid = msg_target(a, b)
     if ch == nil or mid == nil then return nil, "need channel and message id" end
-    create r, code = rest("PUT", "/channels/" .. ch .. "/messages/pins/" .. mid, nil)
-    if code == 404 then r, code = rest("PUT", "/channels/" .. ch .. "/pins/" .. mid, nil) end
+    create r, code = rest("PUT", "/channels/" +# ch +# "/messages/pins/" +# mid, nil)
+    if code == 404 then r, code = rest("PUT", "/channels/" +# ch +# "/pins/" +# mid, nil) end
     return ok_call(r, code)
 end
 bot.msg.unpin = function(a, b, c)
     if a == bot.msg then a, b = b, c end
     create ch, mid = msg_target(a, b)
     if ch == nil or mid == nil then return nil, "need channel and message id" end
-    create r, code = rest("DELETE", "/channels/" .. ch .. "/messages/pins/" .. mid, nil)
-    if code == 404 then r, code = rest("DELETE", "/channels/" .. ch .. "/pins/" .. mid, nil) end
+    create r, code = rest("DELETE", "/channels/" +# ch +# "/messages/pins/" +# mid, nil)
+    if code == 404 then r, code = rest("DELETE", "/channels/" +# ch +# "/pins/" +# mid, nil) end
     return ok_call(r, code)
 end
 
@@ -2223,10 +2359,10 @@ bot.msg.thread = function(a, b, c, d)
     if ch == nil then return nil, "no channel" end
     create r, code = nil, 0
     if mid == nil or mid == false then
-        r, code = rest("POST", "/channels/" .. ch .. "/threads",
+        r, code = rest("POST", "/channels/" +# ch +# "/threads",
             { "name": name, "type": 11, "auto_archive_duration": 1440 })
     else
-        r, code = rest("POST", "/channels/" .. ch .. "/messages/" .. mid .. "/threads",
+        r, code = rest("POST", "/channels/" +# ch +# "/messages/" +# mid +# "/threads",
             { "name": name, "auto_archive_duration": 1440 })
     end
     if r == nil then return nil, code end
@@ -2248,7 +2384,7 @@ bot.msg.file = function(a, b, c, d)
     create path, ch, text = a, b, c
     if path == nil then return nil, "need a file path" end
     create f, ferr = io.open(path, "rb")
-    if f == nil then return nil, "cannot open " .. tostring(path) end
+    if f == nil then return nil, "cannot open " +# tostring(path) end
     create data = f:read("a")
     io.close(f)
     if data == nil then data = "" end
@@ -2256,29 +2392,29 @@ bot.msg.file = function(a, b, c, d)
     create fname = string.gsub(basename(path), "\"", "_")
     create payload = { "attachments": [{ "id": 0, "filename": fname }] }
     if text != nil then payload.content = text end
-    create bd = "----luc" .. tostring(os.time()) .. "7f3a9c"
-    create body = "--" .. bd .. "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n"
-    body = body .. json.encode(payload)
-    body = body .. "\r\n--" .. bd .. "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" .. fname .. "\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-    body = body .. data
-    body = body .. "\r\n--" .. bd .. "--\r\n"
-    create ctype = "multipart/form-data; boundary=" .. bd
+    create bd = "----luc" +# tostring(os.time()) +# "7f3a9c"
+    create body = "--" +# bd +# "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n"
+    body = body +# json.encode(payload)
+    body = body +# "\r\n--" +# bd +# "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" +# fname +# "\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    body = body +# data
+    body = body +# "\r\n--" +# bd +# "--\r\n"
+    create ctype = "multipart/form-data; boundary=" +# bd
     create r, code = nil, 0
     if ch == nil and B.cur != nil and B.cur.kind == "int" then
         create cur = B.cur
         create app = cur.app or B.app
         if not cur.replied and not cur.deferred then bot.slash.defer() end
         if cur.replied then
-            r, code = rest_raw("POST", "/webhooks/" .. tostring(app) .. "/" .. cur.itoken, body, ctype)
+            r, code = rest_raw("POST", "/webhooks/" +# tostring(app) +# "/" +# cur.itoken, body, ctype)
         else
-            r, code = rest_raw("PATCH", "/webhooks/" .. tostring(app) .. "/" .. cur.itoken .. "/messages/@original", body, ctype)
+            r, code = rest_raw("PATCH", "/webhooks/" +# tostring(app) +# "/" +# cur.itoken +# "/messages/@original", body, ctype)
             cur.replied = true
         end
     else
         if ch == nil and B.cur != nil then ch = B.cur.channel end
         ch = resolve_channel(ch)
         if ch == nil then return nil, "no channel in context" end
-        r, code = rest_raw("POST", "/channels/" .. ch .. "/messages", body, ctype)
+        r, code = rest_raw("POST", "/channels/" +# ch +# "/messages", body, ctype)
     end
     if r == nil then return nil, code end
     if code == 200 or code == 201 then return true end
@@ -2337,7 +2473,7 @@ bot.modal.show = function(a, b, c, d)
         if f.max != nil then comp.max_length = f.max end
         rows:append({ "type": 1, "components": [comp] })
     end
-    create r, code = rest("POST", "/interactions/" .. cur.iid .. "/" .. cur.itoken .. "/callback",
+    create r, code = rest("POST", "/interactions/" +# cur.iid +# "/" +# cur.itoken +# "/callback",
         { "type": 9, "data": { "custom_id": id, "title": title or id, "components": rows } })
     if r == nil then return nil, code end
     if code == 204 or code == 200 then
@@ -2371,7 +2507,7 @@ bot.modal.get = function(a, b, c)
 end
 
 -- bot.who() -> id, name of whoever triggered the current command (slash, prefix or button).
--- Handy as a store key:  bot.store.add("coins:" .. bot.who(), 5)
+-- Handy as a store key:  bot.store.add("coins:" +# bot.who(), 5)
 bot.who = function(a)
     if B.cur == nil then return nil end
     return B.cur.uid, B.cur.author
@@ -2407,26 +2543,26 @@ create function st_load()
     if ST.data != nil then return end
     ST.data = {}
     create txt = st_read_file(ST.path)
-    if txt == nil then txt = st_read_file(ST.path .. ".tmp") end   -- a swap that was cut short
+    if txt == nil then txt = st_read_file(ST.path +# ".tmp") end   -- a swap that was cut short
     if txt == nil or string.trim(txt) == "" then return end
     create ok, t = pcall(function() return json.decode(txt) end)
     if ok and type(t) == "table" then
         ST.data = t
     else
         -- unreadable: keep the file as .bad and start empty instead of overwriting it
-        os.remove(ST.path .. ".bad")
-        os.rename(ST.path, ST.path .. ".bad")
+        os.remove(ST.path +# ".bad")
+        os.rename(ST.path, ST.path +# ".bad")
     end
 end
 
 create function st_save()
-    create tmp = ST.path .. ".tmp"
+    create tmp = ST.path +# ".tmp"
     create f = io.open(tmp, "wb")
-    if f == nil then return nil, "cannot write " .. ST.path end
+    if f == nil then return nil, "cannot write " +# ST.path end
     f:write(json.encode(ST.data))
     io.close(f)
     os.remove(ST.path)   -- Windows will not rename over an existing file
-    if not os.rename(tmp, ST.path) then return nil, "cannot replace " .. ST.path end
+    if not os.rename(tmp, ST.path) then return nil, "cannot replace " +# ST.path end
     return true
 end
 
@@ -2464,7 +2600,7 @@ bot.store.add = function(a, b, c)
     st_load()
     create cur = ST.data[tostring(k)]
     if cur == nil then cur = 0 end
-    if type(cur) != "number" then return nil, tostring(k) .. " is not a number" end
+    if type(cur) != "number" then return nil, tostring(k) +# " is not a number" end
     create nv = cur + n
     ST.data[tostring(k)] = nv
     create ok, err = st_save()
@@ -2528,7 +2664,7 @@ bot.paginate = function(a, b)
     end
     create n = es:len()
     PG_N = PG_N + 1
-    create pid = "pg" .. tostring(PG_N) .. "_"
+    create pid = "pg" +# tostring(PG_N) +# "_"
     create timeout = opts.timeout or 60
     create i = opts.start or 0
     if i < 0 or i >= n then i = 0 end
@@ -2537,12 +2673,12 @@ bot.paginate = function(a, b)
     create render = function(idx, off)
         create e = es[idx]
         if n == 1 then return embed_payload(e, nil) end   -- one page: plain embed, no buttons
-        create tag = "Page " .. tostring(idx + 1) .. "/" .. tostring(n)
-        if foot[idx] != nil then e._footer = foot[idx] .. "  -  " .. tag else e._footer = tag end
+        create tag = "Page " +# tostring(idx + 1) +# "/" +# tostring(n)
+        if foot[idx] != nil then e._footer = foot[idx] +# "  -  " +# tag else e._footer = tag end
         create btns = [
-            { "label": "<", "id": pid .. "p", "style": 2, "disabled": off or idx == 0 },
-            { "label": tostring(idx + 1) .. "/" .. tostring(n), "id": pid .. "i", "style": 2, "disabled": true },
-            { "label": ">", "id": pid .. "x", "style": 2, "disabled": off or idx == n - 1 }
+            { "label": "<", "id": pid +# "p", "style": 2, "disabled": off or idx == 0 },
+            { "label": tostring(idx + 1) +# "/" +# tostring(n), "id": pid +# "i", "style": 2, "disabled": true },
+            { "label": ">", "id": pid +# "x", "style": 2, "disabled": off or idx == n - 1 }
         ]
         return { "embeds": [embed_json(e)], "components": embed_rows(btns, nil) }
     end
@@ -2569,7 +2705,7 @@ bot.paginate = function(a, b)
         if target == nil and origin != nil then target = origin.channel end
         cid = resolve_channel(target)
         if cid == nil then restore() return nil, "no channel in context" end
-        create r, code = rest("POST", "/channels/" .. cid .. "/messages", render(i, false))
+        create r, code = rest("POST", "/channels/" +# cid +# "/messages", render(i, false))
         if r == nil then restore() return nil, code end
         if code != 200 and code != 201 then restore() return nil, B.err or r end
         mid = json.decode(r).id
@@ -2592,8 +2728,8 @@ bot.paginate = function(a, b)
                 -- answer strangers privately so Discord does not show "interaction failed"
                 interaction_send({ "content": "Only the person who asked can flip these pages.", "flags": 64 })
             else
-                if ev.cid == pid .. "p" and i > 0 then i = i - 1 end
-                if ev.cid == pid .. "x" and i < n - 1 then i = i + 1 end
+                if ev.cid == pid +# "p" and i > 0 then i = i - 1 end
+                if ev.cid == pid +# "x" and i < n - 1 then i = i + 1 end
                 interaction_send(render(i, false), 7)
                 last = B.cur
                 deadline = wall() + timeout
@@ -2607,11 +2743,11 @@ bot.paginate = function(a, b)
     -- time is up: grey the buttons out (edit the message in place)
     create dead = render(i, true)
     if last != nil then
-        rest("PATCH", "/webhooks/" .. tostring(last.app or B.app) .. "/" .. last.itoken .. "/messages/@original", dead)
+        rest("PATCH", "/webhooks/" +# tostring(last.app or B.app) +# "/" +# last.itoken +# "/messages/@original", dead)
     elseif via_int then
-        rest("PATCH", "/webhooks/" .. tostring(app) .. "/" .. tostring(tok) .. "/messages/@original", dead)
+        rest("PATCH", "/webhooks/" +# tostring(app) +# "/" +# tostring(tok) +# "/messages/@original", dead)
     else
-        rest("PATCH", "/channels/" .. cid .. "/messages/" .. mid, dead)
+        rest("PATCH", "/channels/" +# cid +# "/messages/" +# mid, dead)
     end
     restore()
     B.cur = origin
@@ -2638,7 +2774,7 @@ create function dur_secs(x)
         create b = string.byte(x, i)
         create ch = string.sub(x, i, i)
         if (b >= 48 and b <= 57) or b == 46 then
-            num = num .. ch
+            num = num +# ch
         elseif ch != " " then
             create v = tonumber(num)
             if v == nil then return nil end

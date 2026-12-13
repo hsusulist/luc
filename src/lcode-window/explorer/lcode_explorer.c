@@ -98,7 +98,7 @@ static void ex_reveal(Editor *e,const char *full){
     { char *b=NULL, *p;
       for(p=dir;*p;p++) if(*p=='\\'||*p=='/') b=p;
       if(b) *b=0; else snprintf(dir,sizeof dir,"."); }
-    ex_refresh(e);
+    ex_refresh_keep(e);   /* other open folders stay open */
     /* Walk parts under exdir */
     dl=strlen(e->exdir);
     if(strncmp(full,e->exdir,dl)!=0) return;
@@ -113,7 +113,9 @@ static void ex_reveal(Editor *e,const char *full){
           for(j=0;j<e->exn;j++) if(e->ex[j].isdir){
               const char *bn=e->ex[j].full+strlen(e->ex[j].full);
               while(bn>e->ex[j].full&&bn[-1]!='\\'&&bn[-1]!='/') bn--;
-              if(!strcmp(bn,comp)){ ex_expand(e,j); found=1; break; } }
+              /* the folder on this path (not another one with the same name) */
+              if(!strcmp(bn,comp)&&!strncmp(e->ex[j].full,full,q)&&strlen(e->ex[j].full)==q){
+                  ex_expand(e,j); found=1; break; } }
           if(!found) break; }
         pos=q;
         while(full[pos]=='\\'||full[pos]=='/') pos++;
@@ -135,15 +137,15 @@ static int ed_copy_tree(const char *src,const char *dst,int depth){
     if(depth>32) return 0;
     if(!CreateDirectoryA(dst,NULL) && GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
     { char pat[1120]; WIN32_FIND_DATAA fd; HANDLE fh;
-      snprintf(pat,sizeof pat,"%s\\*",src);
+      snprintf(pat,sizeof pat,"%s" ED_S "*",src);
       fh=FindFirstFileA(pat,&fd);
       if(fh==INVALID_HANDLE_VALUE) return 0;
       i=0;
       do{
           if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
           { char s2[1120], d2[1120];
-            snprintf(s2,sizeof s2,"%s\\%s",src,fd.cFileName);
-            snprintf(d2,sizeof d2,"%s\\%s",dst,fd.cFileName);
+            snprintf(s2,sizeof s2,"%s" ED_S "%s",src,fd.cFileName);
+            snprintf(d2,sizeof d2,"%s" ED_S "%s",dst,fd.cFileName);
             if(!ed_copy_tree(s2,d2,depth+1)){ FindClose(fh); return 0; } }
           if(++i>2000){ FindClose(fh); return 0; }
       }while(FindNextFileA(fh,&fd));
@@ -163,7 +165,7 @@ static void ed_unique(char *out,size_t cap,const char *dir,const char *name,int 
     for(k=0;k<1000;k++){
         if(k==0) snprintf(cand,sizeof cand,"%s - copy%s",stem,ext);
         else snprintf(cand,sizeof cand,"%s - copy (%d)%s",stem,k+1,ext);
-        { char full[1120]; snprintf(full,sizeof full,"%s\\%s",dir,cand);
+        { char full[1120]; snprintf(full,sizeof full,"%s" ED_S "%s",dir,cand);
           if(GetFileAttributesA(full)==INVALID_FILE_ATTRIBUTES){
               snprintf(out,cap,"%s",cand); return; } }
     }
@@ -187,13 +189,13 @@ static int ed_delete_tree(const char *path,int depth){
         if(!(a&FILE_ATTRIBUTE_REPARSE_POINT)){
             char pat[1120]; WIN32_FIND_DATAA fd; HANDLE fh;
             if(depth>32) return 0;
-            snprintf(pat,sizeof pat,"%s\\*",path);
+            snprintf(pat,sizeof pat,"%s" ED_S "*",path);
             fh=FindFirstFileA(pat,&fd);
             if(fh!=INVALID_HANDLE_VALUE){
                 do{
                     char sub[1120];
                     if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
-                    snprintf(sub,sizeof sub,"%s\\%s",path,fd.cFileName);
+                    snprintf(sub,sizeof sub,"%s" ED_S "%s",path,fd.cFileName);
                     if(!ed_delete_tree(sub,depth+1)){ FindClose(fh); return 0; }
                 }while(FindNextFileA(fh,&fd));
                 FindClose(fh);
@@ -272,17 +274,41 @@ static void ed_delete_do(Editor *e){
 /* Insert the untitled placeholder row for a new file/folder (VSCode style).
    It sits right below the selected entry (first child when a folder) and is
    only materialized on disk when the name is confirmed. */
+/* Does item i live directly inside folder dir? */
+static int ex_in_dir(Editor *e,size_t i,const char *dir){
+    const char *f=e->ex[i].full, *b=NULL, *p; size_t n;
+    for(p=f;*p;p++) if(*p=='\\'||*p=='/') b=p;
+    if(!b) return 0;
+    n=(size_t)(b-f);
+    return strlen(dir)==n&&!strncmp(f,dir,n);
+}
 static void ed_nam_place(Editor *e,int isdir){
-    size_t at; int dep; char full[1120];
+    size_t at, j; int dep, placed=0; char full[1120];
+    const char *dir=e->namdir[0]?e->namdir:e->exdir;
+    /* The row goes where the file will really be created (namdir): inside the
+       selected folder, next to the selected file, or into the folder named by
+       the menu (project root = top of the tree). */
     if(e->exsel_ok&&e->exsel<e->exn){
-        if(e->ex[e->exsel].isdir){
+        if(e->ex[e->exsel].isdir&&!strcmp(e->ex[e->exsel].full,dir)){
             if(!e->ex[e->exsel].expanded) ex_expand(e,e->exsel);
-            at=e->exsel+1; dep=e->ex[e->exsel].depth+1;
-        } else { at=e->exsel+1; dep=e->ex[e->exsel].depth; }
-    } else { at=0; dep=1; }
+            at=e->exsel+1; dep=e->ex[e->exsel].depth+1; placed=1;
+        } else if(!e->ex[e->exsel].isdir&&ex_in_dir(e,e->exsel,dir)){
+            at=e->exsel+1; dep=e->ex[e->exsel].depth; placed=1;
+        }
+    }
+    if(!placed){
+        at=0; dep=1;
+        for(j=0;j<e->exn;j++)
+            if(e->ex[j].isdir&&!strcmp(e->ex[j].full,dir)){
+                if(!e->ex[j].expanded) ex_expand(e,j);
+                at=j+1; dep=e->ex[j].depth+1;
+                e->exsel=j; e->exsel_ok=1;
+                break;
+            }
+    }
     if(at>e->exn) at=e->exn;
     if(e->exn>=ED_EX_MAX) return;   /* tree full: type blind, still works */
-    snprintf(full,sizeof full,"%s\\untitled",e->namdir[0]?e->namdir:".");
+    snprintf(full,sizeof full,"%s" ED_S "untitled",e->namdir[0]?e->namdir:".");
     if(e->exn==e->excap){ e->excap=e->excap?e->excap*2:32;
         e->ex=(ExItem*)lrealloc(e->ex,sizeof(ExItem)*e->excap); }
     memmove(&e->ex[at+1],&e->ex[at],(e->exn-at)*sizeof(ExItem));
@@ -339,7 +365,7 @@ static void ed_naming_confirm(Editor *e){
     memcpy(name,e->namb+a,b-a); name[b-a]=0;
     { size_t k; for(k=0;name[k];k++) if(name[k]=='/'||name[k]=='\\'){ snprintf(e->status,sizeof e->status,"bad name"); ed_naming_cancel(e); return; }
       if(!strcmp(name,".")||!strcmp(name,"..")){ snprintf(e->status,sizeof e->status,"bad name"); ed_naming_cancel(e); return; } }
-    snprintf(dest,sizeof dest,"%s\\%s",e->namdir,name);
+    snprintf(dest,sizeof dest,"%s" ED_S "%s",e->namdir,name);
     if(mode==1){
         FILE *f=fopen(dest,"wb");
         if(!f){ snprintf(e->status,sizeof e->status,"cannot create '%s'",dest); ed_naming_cancel(e); return; }

@@ -16,6 +16,7 @@ int  luc_aot_embedded(char **psrc,int *plen);
 #else
 #  include <sys/wait.h>
 #  include <termios.h>
+#  include <sys/ioctl.h>
 #  include <dirent.h>
 #  include <sys/time.h>
 #  include <sys/stat.h>
@@ -66,6 +67,447 @@ int truthy(Value v){ return !(v.t==LT_NIL || (v.t==LT_BOOL && !v.u.b)); }
 
 /* errors, allocation, strings, constructors */
 
+/* ---- error reports (part 1: what went wrong, collected when the error is raised) ----
+   The error value stays the plain "file:line: message" string (pcall sees exactly that).
+   Next to it g_dg keeps the details a person needs: the exact column, what to underline,
+   a second place to point at, help lines and the call stack. luc_report_error() prints
+   them when nothing caught the error. */
+#define DG_MAXFR 24
+typedef struct { char src[300]; int line, col, len; char label[240]; } DgSpan;
+static struct {
+    int on;                      /* describes the error whose text is msg */
+    char msg[1200];
+    char kind[20];               /* syntax, name, type, index, call, argument, raised, runtime */
+    char head[600];              /* short headline (msg without "file:line: ") */
+    DgSpan main, second; int has2;
+    char find[128]; int findmode;   /* runtime: word to underline (1 = name before '(' / ':') */
+    char help[4][400]; int nhelp;
+    char note[3][400]; int nnote;
+    int nfr; struct { char src[300]; int line; char fn[100]; int rep; } fr[DG_MAXFR]; int frmore;
+} g_dg;
+
+ErrJmp *luc_pcall_jb;
+static int dg_quiet(void){ return V.errjmp&&V.errjmp==luc_pcall_jb; }
+static void dg_begin(const char *msg,const char *kind){
+    memset(&g_dg,0,sizeof g_dg);
+    g_dg.on=1;
+    snprintf(g_dg.msg,sizeof g_dg.msg,"%s",msg);
+    snprintf(g_dg.kind,sizeof g_dg.kind,"%s",kind);
+}
+static void dg_help(const char *fmt,...){
+    va_list ap; if(g_dg.nhelp>=4) return;
+    va_start(ap,fmt); vsnprintf(g_dg.help[g_dg.nhelp++],sizeof g_dg.help[0],fmt,ap); va_end(ap);
+}
+static void dg_note(const char *fmt,...){
+    va_list ap; if(g_dg.nnote>=3) return;
+    va_start(ap,fmt); vsnprintf(g_dg.note[g_dg.nnote++],sizeof g_dg.note[0],fmt,ap); va_end(ap);
+}
+static void dg_set(DgSpan *sp,const char *src,int line,int col,int len,const char *label){
+    snprintf(sp->src,sizeof sp->src,"%s",src?src:"?");
+    sp->line=line; sp->col=col; sp->len=len;
+    snprintf(sp->label,sizeof sp->label,"%s",label?label:"");
+}
+/* edit distance, ignoring case; small strings only */
+static int dg_dist(const char *a,const char *b){
+    int la=(int)strlen(a), lb=(int)strlen(b), d[40][40];
+    if(la>38||lb>38) return 99;
+    for(int i=0;i<=la;i++) d[i][0]=i;
+    for(int j=0;j<=lb;j++) d[0][j]=j;
+    for(int i=1;i<=la;i++) for(int j=1;j<=lb;j++){
+        int c=tolower((unsigned char)a[i-1])!=tolower((unsigned char)b[j-1]);
+        int v=d[i-1][j]+1; if(d[i][j-1]+1<v) v=d[i][j-1]+1; if(d[i-1][j-1]+c<v) v=d[i-1][j-1]+c;
+        if(i>1&&j>1&&tolower((unsigned char)a[i-1])==tolower((unsigned char)b[j-2])&&
+           tolower((unsigned char)a[i-2])==tolower((unsigned char)b[j-1])&&d[i-2][j-2]+1<v) v=d[i-2][j-2]+1;
+        d[i][j]=v;
+    }
+    return d[la][lb];
+}
+static int dg_close(const char *want,const char *have){
+    int n=(int)strlen(want), lim=n<=3?1:n<=6?2:3, dd;
+    if(!strcmp(want,have)) return 0;
+    dd=dg_dist(want,have);
+    if(dd<=lim) return 1;
+    return 0;
+}
+/* best-matching names: keeps up to 3 */
+typedef struct { char name[3][80]; int dist[3]; int n; } DgSugg;
+static void dg_offer(DgSugg *s,const char *want,const char *have){
+    int dd,i,j;
+    if(!have||!*have||!strcmp(want,have)||(have[0]=='_'&&have[1]=='_')) return;
+    if(!dg_close(want,have)) return;
+    dd=dg_dist(want,have);
+    for(i=0;i<s->n;i++) if(!strcmp(s->name[i],have)) return;
+    for(i=0;i<s->n&&s->dist[i]<=dd;i++);
+    if(i>=3) return;
+    for(j=(s->n<3?s->n:2);j>i;j--){ memcpy(s->name[j],s->name[j-1],80); s->dist[j]=s->dist[j-1]; }
+    snprintf(s->name[i],80,"%s",have); s->dist[i]=dd;
+    if(s->n<3) s->n++;
+}
+static void dg_offer_table(DgSugg *s,const char *want,Table *t,int depth){
+    if(!t||depth>3) return;
+    for(int i=0;i<t->ecap;i++)
+        if(t->ents[i].k.t==LT_STR&&t->ents[i].v.t!=LT_NIL) dg_offer(s,want,AS_STR(t->ents[i].k)->s);
+    if(t->meta){
+        for(int i=0;i<t->meta->ecap;i++)
+            if(t->meta->ents[i].k.t==LT_STR&&!strcmp(AS_STR(t->meta->ents[i].k)->s,"__index")&&
+               (t->meta->ents[i].v.t==LT_TABLE||t->meta->ents[i].v.t==LT_LIST))
+                dg_offer_table(s,want,AS_TAB(t->meta->ents[i].v),depth+1);
+    }
+}
+/* the keys a table answers to (its own and its __index chain), as "a, b, c" */
+static int dg_keys(Table *t,char *out,size_t cap,int depth){
+    int n=0; size_t o=strlen(out);
+    if(!t||depth>3) return 0;
+    for(int i=0;i<t->ecap&&o+40<cap;i++)
+        if(t->ents[i].k.t==LT_STR&&t->ents[i].v.t!=LT_NIL){
+            const char *k=AS_STR(t->ents[i].k)->s;
+            if(k[0]=='_'&&k[1]=='_') continue;
+            o+=(size_t)snprintf(out+o,cap-o,"%s%s",o?", ":"",k); n++;
+        }
+    if(t->meta)
+        for(int i=0;i<t->meta->ecap;i++)
+            if(t->meta->ents[i].k.t==LT_STR&&!strcmp(AS_STR(t->meta->ents[i].k)->s,"__index")&&
+               (t->meta->ents[i].v.t==LT_TABLE||t->meta->ents[i].v.t==LT_LIST))
+                n+=dg_keys(AS_TAB(t->meta->ents[i].v),out,cap,depth+1);
+    return n;
+}
+
+/* which instruction last wrote register reg before lastpc (-1: unknown / more than one path) */
+static int dg_jumpop(int op){ return op==OP_JMP||op==OP_JMPIF||op==OP_JMPIFNOT||op==OP_FORPREP||op==OP_FORLOOP; }
+static int dg_setreg(Proto *p,int lastpc,int reg){
+    int setreg=-1, jmptarget=0;
+    if(lastpc>p->ncode) lastpc=p->ncode;
+    for(int pc=0;pc<lastpc;pc++){
+        uint32_t i=p->code[pc]; int op=GET_OP(i), a=GET_A(i), change=0;
+        if(dg_jumpop(op)){
+            int dest=pc+1+GET_sBx(i);
+            if(pc<dest&&dest<=lastpc&&dest>jmptarget) jmptarget=dest;
+            if(op==OP_FORPREP||op==OP_FORLOOP) change=reg>=a;
+        } else switch(op){
+            case OP_SETGLOBAL: case OP_SETUPVAL: case OP_SETTABLE: case OP_SETLIST:
+            case OP_RETURN: case OP_CLOSE: case OP_APPEND: break;
+            case OP_LOADNIL: change=reg>=a&&reg<=a+GET_B(i); break;
+            case OP_SELF: change=reg==a||reg==a+1; break;
+            case OP_MOVE: case OP_LOADK: case OP_LOADKA: case OP_LOADKC: case OP_LOADKG:
+            case OP_LOADKS: case OP_LOADBOOL: case OP_GETGLOBAL: case OP_GETUPVAL:
+            case OP_GETTABLE: case OP_NEWTABLE: case OP_ADD: case OP_SUB: case OP_MUL:
+            case OP_DIV: case OP_MOD: case OP_POW: case OP_UNM: case OP_NOT: case OP_LEN:
+            case OP_CONCAT: case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT:
+            case OP_GE: case OP_IN: case OP_EQJ: case OP_NEJ: case OP_LTJ: case OP_LEJ:
+            case OP_GTJ: case OP_GEJ: case OP_CLOSURE:
+                change=reg==a; break;
+            default: change=reg>=a; break;        /* CALL, VARARG, loops, anything new */
+        }
+        if(change) setreg=pc<jmptarget?-1:pc;
+    }
+    return setreg;
+}
+static int dg_isloadk(int op){ return op==OP_LOADK||op==OP_LOADKA||op==OP_LOADKC||op==OP_LOADKG||op==OP_LOADKS; }
+static const char *dg_kname(Proto *p,int pc,int reg){
+    int sp=dg_setreg(p,pc,reg);
+    if(sp>=0&&dg_isloadk(GET_OP(p->code[sp]))){
+        int k=GET_Bx(p->code[sp]);
+        if(k<p->nk&&p->k[k].t==LT_STR) return AS_STR(p->k[k])->s;
+    }
+    return NULL;
+}
+static const char *dg_localname(Proto *p,int pc,int reg){
+    const char *r=NULL;
+    for(int i=0;i<p->nlocv;i++)
+        if(p->locv[i].reg==reg&&p->locv[i].startpc<=pc&&(p->locv[i].endpc<0||pc<p->locv[i].endpc)) r=p->locv[i].name->s;
+    if(r&&r[0]=='_'&&r[1]=='_') return NULL;
+    return r;
+}
+/* "global 'x'" / "local 'x'" / "field 'x'" / "method 'x'": kind + name of what is in reg at pc */
+static int dg_objname(Proto *p,int pc,int reg,const char **kind,const char **name,int depth){
+    const char *ln=dg_localname(p,pc,reg);
+    int sp;
+    if(ln){ *kind="local"; *name=ln; return 1; }
+    if(depth>4) return 0;
+    sp=dg_setreg(p,pc,reg);
+    if(sp<0) return 0;
+    {   uint32_t i=p->code[sp]; int op=GET_OP(i);
+        if(op==OP_MOVE&&GET_B(i)<GET_A(i)) return dg_objname(p,sp,GET_B(i),kind,name,depth+1);
+        if(op==OP_GETGLOBAL){
+            int k=GET_Bx(i); if(k<p->nk&&p->k[k].t==LT_STR){ *kind="global"; *name=AS_STR(p->k[k])->s; return 1; }
+        }
+        if(op==OP_GETTABLE){ const char *k=dg_kname(p,sp,GET_C(i)); if(k){ *kind="field"; *name=k; return 1; } }
+        if(op==OP_SELF){ const char *k=dg_kname(p,sp,GET_C(i)); if(k){ *kind="method"; *name=k; return 1; } }
+        if(op==OP_GETUPVAL&&p->upnm&&GET_B(i)<p->nup&&p->upnm[GET_B(i)]){
+            *kind="variable"; *name=p->upnm[GET_B(i)]->s; return 1;
+        }
+    }
+    return 0;
+}
+
+/* the running LUC function's proto, the faulting instruction and its frame base */
+static int dg_where(LucState *L,Proto **pp,int *pc,Value **base){
+    CallInfo *ci;
+    if(!L||L->nci<=0) return 0;
+    ci=&L->ci[L->nci-1];
+    if(!ci->cl||!ci->cl->p||!ci->savedpc) return 0;
+    *pp=ci->cl->p; *pc=(int)(ci->savedpc-ci->cl->p->code)-1;
+    if(*pc<0||*pc>=(*pp)->ncode) return 0;
+    *base=L->stack+ci->base;
+    return 1;
+}
+static void dg_frames(LucState *L){
+    int n=0;
+    if(!L) return;
+    for(int k=L->nci-1;k>=0;k--){
+        CallInfo *ci=&L->ci[k];
+        Proto *p; int pc;
+        if(!ci->cl||!ci->cl->p||!ci->savedpc) continue;
+        p=ci->cl->p; pc=(int)(ci->savedpc-p->code)-1;
+        if(pc<0) pc=0;
+        if(pc>=p->ncode) pc=p->ncode-1;
+        if(n>0&&g_dg.fr[n-1].line==(p->ncode>0?p->lines[pc]:0)&&p->source&&!strcmp(g_dg.fr[n-1].src,p->source->s)){
+            g_dg.fr[n-1].rep++; continue;                  /* the same call again (recursion) */
+        }
+        if(n>=DG_MAXFR){ g_dg.frmore++; continue; }
+        snprintf(g_dg.fr[n].src,sizeof g_dg.fr[n].src,"%s",p->source?p->source->s:"?");
+        g_dg.fr[n].line=p->ncode>0?p->lines[pc]:0; g_dg.fr[n].rep=0;
+        if(p->name&&strcmp(p->name->s,"?"))
+            snprintf(g_dg.fr[n].fn,sizeof g_dg.fr[n].fn,"%s",p->name->s);
+        else if(k==0&&L==V.mainco) snprintf(g_dg.fr[n].fn,sizeof g_dg.fr[n].fn,"<main file>");
+        else snprintf(g_dg.fr[n].fn,sizeof g_dg.fr[n].fn,"<function from line %d>",p->linedef);
+        n++;
+    }
+    g_dg.nfr=n;
+}
+
+/* the source of every chunk compiled, for the code snippet in a report */
+static struct { char *name; char *src; int len; } g_srcreg[96];
+static int g_srcnext;
+void luc_dg_add_source(const char *name,const char *src,int len){
+    int slot=-1;
+    if(!name||!src||len<0) return;
+    for(int i=0;i<96;i++) if(g_srcreg[i].name&&!strcmp(g_srcreg[i].name,name)){ slot=i; break; }
+    if(slot<0){ slot=g_srcnext; g_srcnext=(g_srcnext+1)%96; free(g_srcreg[slot].name); g_srcreg[slot].name=NULL; }
+    free(g_srcreg[slot].src);
+    if(!g_srcreg[slot].name){
+        size_t n=strlen(name); g_srcreg[slot].name=(char*)malloc(n+1);
+        if(!g_srcreg[slot].name) return;
+        memcpy(g_srcreg[slot].name,name,n+1);
+    }
+    g_srcreg[slot].src=(char*)malloc((size_t)len+1);
+    if(!g_srcreg[slot].src){ g_srcreg[slot].len=0; return; }
+    memcpy(g_srcreg[slot].src,src,(size_t)len); g_srcreg[slot].src[len]=0;
+    g_srcreg[slot].len=len;
+}
+static const char *dg_source(const char *name,int *len){
+    for(int i=0;i<96;i++) if(g_srcreg[i].name&&g_srcreg[i].src&&!strcmp(g_srcreg[i].name,name)){
+        *len=g_srcreg[i].len; return g_srcreg[i].src;
+    }
+    return NULL;
+}
+/* line n (1-based) of text: pointer + length without the line break */
+static const char *dg_line(const char *s,int len,int n,int *ll){
+    const char *p=s, *e=s+len;
+    for(int i=1;i<n&&p<e;i++){ const char *q=memchr(p,'\n',(size_t)(e-p)); if(!q) return NULL; p=q+1; }
+    if(p>e) return NULL;
+    { const char *q=memchr(p,'\n',(size_t)(e-p)); int l=(int)((q?q:e)-p);
+      if(l>0&&p[l-1]=='\r') l--;
+      *ll=l; }
+    return p;
+}
+/* where `name` is created in a chunk: "create function name", "create name", "function name" */
+static int dg_defined_at(const char *src,int len,const char *name){
+    int ln=1, nl=(int)strlen(name);
+    const char *p=src, *e=src+len;
+    while(p<e){
+        const char *q=memchr(p,'\n',(size_t)(e-p)), *le=q?q:e, *t=p;
+        while(t<le&&(*t==' '||*t=='\t')) t++;
+        if(le-t>7&&!strncmp(t,"create ",7)){
+            t+=7; while(t<le&&*t==' ') t++;
+            if(le-t>9&&!strncmp(t,"function ",9)){ t+=9; while(t<le&&*t==' ') t++; }
+        } else if(le-t>9&&(!strncmp(t,"function ",9))){ t+=9; while(t<le&&*t==' ') t++; }
+        else if(le-t>8&&(!strncmp(t,"command ",8))){ t+=8; while(t<le&&*t==' ') t++; }
+        else t=NULL;
+        if(t&&le-t>=nl&&!strncmp(t,name,(size_t)nl)&&(t+nl==le||!(isalnum((unsigned char)t[nl])||t[nl]=='_')))
+            return ln;
+        if(!q) break;
+        p=q+1; ln++;
+    }
+    return 0;
+}
+
+/* runtime error: fill g_dg from the faulting instruction; may add " (global 'x')" to msg */
+static void dg_runtime(char *msg,size_t cap,const char *bare){
+    LucState *L=V.cur; Proto *p=NULL; int pc=0; Value *base=NULL;
+    const char *kind=NULL,*name=NULL, *srcname, *owner=NULL;
+    int reg=-1, have=0, op=-1, line=0;
+    char extra[200]=""; const char *kd="runtime";
+    if(!strncmp(bare,"attempt to call",15)) kd="call";
+    else if(!strncmp(bare,"attempt to index",16)||!strncmp(bare,"list index",10)||!strncmp(bare,"table index",11)) kd="index";
+    else if(!strncmp(bare,"attempt to perform",18)||!strncmp(bare,"attempt to concatenate",22)||
+            !strncmp(bare,"attempt to compare",18)||!strncmp(bare,"attempt to get length",21)||
+            !strncmp(bare,"attempt to use 'in'",19)) kd="type";
+    else if(!strncmp(bare,"bad argument",12)) kd="argument";
+    else if(strstr(bare,"stack overflow")) kd="overflow";
+    else if(strstr(bare,"is Lua syntax")) kd="lua";
+    if(dg_where(L,&p,&pc,&base)){
+        uint32_t ins=p->code[pc]; op=GET_OP(ins);
+        line=p->lines[pc];
+        /* a fused LOADK* runs the next instruction too: the fault is there */
+        if(dg_isloadk(op)&&op!=OP_LOADK&&pc+1<p->ncode){ pc++; ins=p->code[pc]; op=GET_OP(ins); }
+        if(!strcmp(kd,"call")&&op==OP_CALL) reg=GET_A(ins);
+        else if(!strcmp(kd,"index")&&(op==OP_GETTABLE||op==OP_SELF)) reg=GET_B(ins);
+        else if(!strcmp(kd,"index")&&op==OP_SETTABLE) reg=GET_A(ins);
+        else if(!strcmp(kd,"type")){
+            int b=GET_B(ins), c=GET_C(ins);
+            const char *bad=strstr(bare," a ");          /* "... on a nil value" */
+            if(op==OP_LEN||op==OP_UNM) reg=b;
+            else if((op>=OP_ADD&&op<=OP_IN)||(op>=OP_EQJ&&op<=OP_GEJ)){
+                if(bad){ char tn[24]; int k=0; bad+=3; while(bad[k]&&bad[k]!=' '&&k<23){ tn[k]=bad[k]; k++; } tn[k]=0;
+                    if(base&&!strcmp(type_name(base[b]),tn)) reg=b;
+                    else if(base&&!strcmp(type_name(base[c]),tn)) reg=c;
+                    else reg=b;
+                } else reg=b;
+            }
+        } else if(!strcmp(kd,"argument")&&op==OP_CALL) reg=GET_A(ins);
+        if(!strcmp(kd,"type")&&op>=OP_ADDEQ&&op<=OP_DIVEQ&&base){
+            /* obj[key] += v : either v or the field itself is the bad one */
+            int b=GET_B(ins), c=GET_C(ins); const char *bad=strstr(bare," a "); char tn[24]="";
+            if(bad){ int k=0; bad+=3; while(bad[k]&&bad[k]!=' '&&k<23){ tn[k]=bad[k]; k++; } tn[k]=0; }
+            if(tn[0]&&!strcmp(type_name(base[c]),tn)) reg=c;
+            else { const char *kn=dg_kname(p,pc,b); if(kn){ const char *k2,*n2; kind="field"; name=kn; have=1;
+                   if(dg_objname(p,pc,GET_A(ins),&k2,&n2,1)) owner=n2; } }
+        }
+        if(reg>=0) have=dg_objname(p,pc,reg,&kind,&name,0);
+        if(have&&reg>=0&&!strcmp(kind,"field")){        /* p.bonus: owner = p */
+            int sp=dg_setreg(p,pc,reg); const char *k2,*n2;
+            if(sp>=0&&GET_OP(p->code[sp])==OP_GETTABLE&&dg_objname(p,sp,GET_B(p->code[sp]),&k2,&n2,1)) owner=n2;
+        }
+    }
+    srcname=(p&&p->source)?p->source->s:"?";
+    if(!p){ Str *cs=NULL; int cl=L?luc_curline(L,&cs):0; if(cs){ srcname=cs->s; line=cl; } }
+    if(have&&(!strcmp(kd,"call")||!strcmp(kd,"index")||!strcmp(kd,"type"))&&!strstr(bare,"(")){
+        snprintf(extra,sizeof extra," (%s '%s')",kind,name);
+        if(strlen(msg)+strlen(extra)<cap) strcat(msg,extra);
+    }
+    dg_begin(msg,kd);
+    snprintf(g_dg.head,sizeof g_dg.head,"%s%s",bare,extra);
+    dg_set(&g_dg.main,srcname,line,0,0,"");
+    if(have){ snprintf(g_dg.find,sizeof g_dg.find,"%s",name); g_dg.findmode=!strcmp(kd,"call")?1:0; }
+    if(dg_quiet()) return;               /* pcall will catch it: the name above is enough */
+    dg_frames(L);
+
+    /* what to say under the code, and what to try */
+    {   const char *src=NULL; int slen=0; int defl=0;
+        if(p&&p->source) src=dg_source(p->source->s,&slen);
+        if(!strcmp(kd,"call")){
+            const char *tn=strstr(bare,"a ")?strstr(bare,"a ")+2:"nil value";
+            int isnil=!strncmp(tn,"nil",3);
+            if(have){
+                snprintf(g_dg.main.label,sizeof g_dg.main.label,"`%s` is %s here, so it cannot be called",name,isnil?"nil":tn);
+                if(isnil){
+                    DgSugg sg; memset(&sg,0,sizeof sg);
+                    if(!strcmp(kind,"global")||!strcmp(kind,"local")||!strcmp(kind,"variable")){
+                        if(src) defl=dg_defined_at(src,slen,name);
+                        for(int i=0;i<V.globals->ecap;i++)
+                            if(V.globals->ents[i].k.t==LT_STR&&V.globals->ents[i].v.t!=LT_NIL)
+                                dg_offer(&sg,name,AS_STR(V.globals->ents[i].k)->s);
+                        for(int i=0;i<p->nlocv;i++)
+                            if(p->locv[i].startpc<=pc&&(p->locv[i].endpc<0||pc<p->locv[i].endpc)) dg_offer(&sg,name,p->locv[i].name->s);
+                        if(p->upnm) for(int i=0;i<p->nup;i++) if(p->upnm[i]) dg_offer(&sg,name,p->upnm[i]->s);
+                        if(defl>line) dg_help("`%s` is created on line %d, below this line. LUC runs from the top, so move it above line %d, or call it as connect(function.%s()) to wait for it",name,defl,line,name);
+                        else if(defl>0&&defl<line) dg_help("`%s` is created on line %d, but inside another block or function, so it is not visible here (or it was set back to nil)",name,defl);
+                        if(sg.n) dg_help("did you mean `%s`?%s%s%s%s",sg.name[0],sg.n>1?" (or `":"",sg.n>1?sg.name[1]:"",sg.n>1?"`":"",sg.n>1?")":"");
+                        if(!defl&&!sg.n) dg_note("nothing named `%s` exists when this line runs - create it first: create function %s() ... end",name,name);
+                    } else {   /* field / method */
+                        Value obj=NIL;
+                        uint32_t si; int sp=dg_setreg(p,pc,reg);
+                        if(sp>=0){ si=p->code[sp];
+                            if(GET_OP(si)==OP_SELF) obj=base[GET_A(si)+1];
+                            else if(GET_OP(si)==OP_GETTABLE&&GET_B(si)!=GET_A(si)) obj=base[GET_B(si)];
+                        }
+                        if(obj.t==LT_TABLE||obj.t==LT_LIST){
+                            char keys[300]=""; int nk;
+                            dg_offer_table(&sg,name,AS_TAB(obj),0);
+                            if(sg.n) dg_help("did you mean `%s`?",sg.name[0]);
+                            nk=dg_keys(AS_TAB(obj),keys,sizeof keys,0);
+                            if(nk>0&&nk<=14) dg_note("that %s has: %s",obj.t==LT_LIST?"list":"table",keys);
+                        }
+                        if(!sg.n) dg_note("there is no %s called `%s` on it - check the spelling, or that the library that adds it is imported",!strcmp(kind,"method")?"method":"function",name);
+                    }
+                } else dg_help("only functions can be called; `%s` holds a %s",name,tn);
+            } else snprintf(g_dg.main.label,sizeof g_dg.main.label,"this value is %s, so it cannot be called",isnil?"nil":tn);
+        } else if(!strcmp(kd,"index")){
+            if(!strncmp(bare,"attempt to index",16)){
+                const char *tn=strstr(bare," a ")?strstr(bare," a ")+3:"nil value";
+                if(have){
+                    snprintf(g_dg.main.label,sizeof g_dg.main.label,"`%s` is %s here, so it has no fields",name,!strncmp(tn,"nil",3)?"nil":tn);
+                    if(!strncmp(tn,"nil",3)){
+                        dg_help("check it before using it: if %s != nil then ... end",name);
+                        if(!strcmp(kind,"field")) dg_note("`%s` does not exist on the table it was read from (or was never set)",name);
+                        else if(!strcmp(kind,"global")&&src&&(defl=dg_defined_at(src,slen,name))>line)
+                            dg_help("`%s` is created on line %d, below this line",name,defl);
+                    }
+                } else snprintf(g_dg.main.label,sizeof g_dg.main.label,"this value is %s, so it has no fields",!strncmp(tn,"nil",3)?"nil":tn);
+            } else if(strstr(bare,"out of range")){
+                snprintf(g_dg.main.label,sizeof g_dg.main.label,"this index is outside the list");
+                dg_note("lists start at 0: a list with 3 items has indexes 0, 1 and 2 - len(list) gives the count");
+            } else if(strstr(bare,"not an integer")){
+                snprintf(g_dg.main.label,sizeof g_dg.main.label,"list indexes are whole numbers");
+                dg_help("round it first: list[math.floor(i)]");
+            } else if(strstr(bare,"index is nil")){
+                snprintf(g_dg.main.label,sizeof g_dg.main.label,"the key used here is nil");
+                dg_help("a dict key cannot be nil - check the variable used as the key");
+            }
+        } else if(!strcmp(kd,"type")){
+            const char *tn=strstr(bare," a ")?strstr(bare," a ")+3:"";
+            char t1[24]="";
+            { int k=0; while(tn[k]&&tn[k]!=' '&&k<23){ t1[k]=tn[k]; k++; } t1[k]=0; }
+            if(have) snprintf(g_dg.main.label,sizeof g_dg.main.label,"`%s` is %s here",name,t1[0]?t1:"the wrong type");
+            else snprintf(g_dg.main.label,sizeof g_dg.main.label,"%s value used here",t1[0]?t1:"wrong");
+            if(!strncmp(bare,"attempt to perform",18)){
+                if(!strcmp(t1,"nil")){
+                    if(have&&!strcmp(kind,"field")) dg_help("`%s.%s` is not set: set it first, or use a default: (%s.%s or 0)",owner?owner:"x",name,owner?owner:"x",name);
+                    else if(have&&!strcmp(kind,"global")) dg_help("`%s` has no value: create it first, e.g. create %s = 0",name,name);
+                    else if(have) dg_help("give `%s` a value first, e.g. %s = 0",name,name);
+                    else dg_help("one side of the math is nil - check that every variable has a value");
+                } else if(!strcmp(t1,"string")){
+                    dg_help("to join text use +#  (\"score: \" +# n)");
+                    dg_help("to read a number from text use tonumber(s)");
+                } else dg_note("math works on numbers; this is a %s",t1);
+            } else if(!strncmp(bare,"attempt to concatenate",22)){
+                if(have) dg_help("+# needs text or numbers: use tostring(%s), or (%s or \"\") for a default",name,name);
+                else dg_help("+# needs text or numbers: wrap the value in tostring(...)");
+            } else if(!strncmp(bare,"attempt to compare",18)){
+                dg_help("both sides of < > <= >= must be numbers (or both text): convert with tonumber(...) or tostring(...)");
+            } else if(!strncmp(bare,"attempt to get length",21)){
+                dg_help("len() works on text, lists and dicts");
+            }
+        } else if(!strcmp(kd,"argument")){
+            if(have) snprintf(g_dg.main.label,sizeof g_dg.main.label,"wrong value given to `%s`",name);
+            else snprintf(g_dg.main.label,sizeof g_dg.main.label,"wrong value given here");
+            {   const char *lib=NULL;
+                if(have&&!strcmp(kind,"field")){            /* string.upper -> help string */
+                    int sp=dg_setreg(p,pc,reg); const char *k2,*n2;
+                    if(sp>=0&&GET_OP(p->code[sp])==OP_GETTABLE&&dg_objname(p,sp,GET_B(p->code[sp]),&k2,&n2,1)&&!strcmp(k2,"global")) lib=n2;
+                }
+                if(lib) dg_note("see `luc help %s` for how to call %s.%s",lib,lib,name);
+                else { const char *q=strchr(bare,'\''); if(q){ char fn[64]; int k=0; q++; while(q[k]&&q[k]!='\''&&k<63){ fn[k]=q[k]; k++; } fn[k]=0;
+                    char *dot=strchr(fn,'.'); if(dot) *dot=0;
+                    dg_note("see `luc help %s` for how to call it",fn); } } }
+        } else if(!strncmp(bare,"module '",8)&&strstr(bare,"not found")){
+            char mod[80]; int k=0; const char *q=bare+8; while(q[k]&&q[k]!='\''&&k<79){ mod[k]=q[k]; k++; } mod[k]=0;
+            snprintf(g_dg.main.label,sizeof g_dg.main.label,"nothing named '%s' to import",mod);
+            if(strstr(bare,"luc install")) ;
+            else if(!strcmp(mod,"discord")||!strcmp(mod,"ai")||!strcmp(mod,"window"))
+                dg_help("it is a LUC package: install it with  luc install -p %s",mod);
+            else dg_help("LUC looks for %s.luc next to this file and in luc_modules - check the name and the folder",mod);
+        } else if(!strcmp(kd,"overflow")){
+            snprintf(g_dg.main.label,sizeof g_dg.main.label,"the calls never stopped here");
+            dg_help("a function keeps calling itself: give it a case that returns without calling again");
+        } else if(!strcmp(kd,"lua")){
+            const char *d=strstr(bare," - ");
+            if(d){ dg_help("%s",d+3); snprintf(g_dg.head,sizeof g_dg.head,"%.*s",(int)(d-bare),bare); }
+        }
+    }
+}
+
 void luc_throw(Value err){
     V.errval = err;
     if(V.errjmp) longjmp(V.errjmp->jb,1);
@@ -82,7 +524,18 @@ void luc_error(const char *fmt,...){
         snprintf(msg,sizeof msg,"%s:%d: %s",src->s,line,buf);
     else
         snprintf(msg,sizeof msg,"%s",buf);
+    dg_runtime(msg,sizeof msg,buf);
     luc_throw(mkobj(LT_STR,str_fromc(msg)));
+}
+/* error("text") from LUC code: point at the call, keep the stack */
+void luc_dg_user(const char *msg){
+    Str *src=NULL; int line=V.cur? luc_curline(V.cur,&src) : 0;
+    const char *head=msg;
+    { const char *q=strstr(msg,": "); if(q&&src&&!strncmp(msg,src->s,strlen(src->s))) head=q+2; }
+    dg_begin(msg,"raised");
+    snprintf(g_dg.head,sizeof g_dg.head,"%s",head);
+    dg_set(&g_dg.main,src?src->s:"?",line,0,0,"error(...) was called here");
+    if(!dg_quiet()) dg_frames(V.cur);
 }
 
 /* object allocation */
@@ -447,6 +900,8 @@ static void mark_obj(Obj *o){
             for(int i=0;i<p->np;i++) mark_obj((Obj*)p->p[i]);
             if(p->name)  mark_obj((Obj*)p->name);
             if(p->source)mark_obj((Obj*)p->source);
+            for(int i=0;i<p->nlocv;i++) if(p->locv[i].name) mark_obj((Obj*)p->locv[i].name);
+            if(p->upnm) for(int i=0;i<p->nup;i++) if(p->upnm[i]) mark_obj((Obj*)p->upnm[i]);
             break; }
         case LT_FUNC: {
             Closure *c=(Closure*)o;
@@ -480,7 +935,7 @@ static void mark_value(Value v){
 static void free_obj(Obj *o){
     switch(o->type){
         case LT_TABLE: case LT_LIST: { Table*t=(Table*)o; free(t->arr); free(t->ents); break; }
-        case LT_PROTO: { Proto*p=(Proto*)o; free(p->code); free(p->lines); free(p->k); free(p->p); break; }
+        case LT_PROTO: { Proto*p=(Proto*)o; free(p->code); free(p->lines); free(p->k); free(p->p); free(p->locv); free(p->upnm); break; }
         case LT_FUNC:  { Closure*c=(Closure*)o; free(c->up); break; }
         case LT_CFUNC: { CFunc*c=(CFunc*)o; free(c->up); break; }
         case LT_BUFFER:{ Buffer*b=(Buffer*)o; free(b->b); break; }
@@ -693,11 +1148,50 @@ typedef struct {
     int t; double num; Str *str; int tline;
 /* lookahead */
     int has_ahead; int at; double anum; Str *astr; int atline;
+/* where tokens sit in the text, for error reports (caret under the token) */
+    const char *buf;                     /* start of the text */
+    const char *tok0; int tok0line;      /* token being scanned */
+    const char *tp; int tlen, tpline;    /* current token */
+    const char *ap; int alen, apline;    /* lookahead token */
+    const char *pe; int peline;          /* end of the token before the current one */
+/* blocks opened and not yet closed ('if' ... 'end'), so "'end' expected" can point at them */
+    struct { int tok, line; const char *at; int paren; } open[64];
+    int nopen, pdepth, pendhdr, lasttok;
+    const char *strayend; int strayline;  /* an 'end' that closes nothing */
 } Lexer;
 
+/* byte column (1-based) of `at` on its line */
+static int dg_bytecol(const char *buf,const char *at){
+    const char *p=at;
+    if(!buf||!at||at<buf) return 0;
+    while(p>buf&&p[-1]!='\n') p--;
+    return (int)(at-p)+1;
+}
+/* headline + help from a "X is Lua syntax - do Y" style message */
+static void dg_split_hint(const char *msg){
+    const char *d=strstr(msg," - ");
+    if(d&&(strstr(msg,"Lua")||strstr(msg,"removed")||strstr(msg,"strict")||strstr(msg,"did you mean")||strstr(msg,"LUC"))){
+        snprintf(g_dg.head,sizeof g_dg.head,"%.*s",(int)(d-msg),msg);
+        dg_help("%s",d+3);
+    } else snprintf(g_dg.head,sizeof g_dg.head,"%s",msg);
+}
 static void lex_error(Lexer *lx,const char *msg){
     char b[512];
     snprintf(b,sizeof b,"%s:%d: %s",lx->source->s,lx->line,msg);
+    dg_begin(b,"syntax");
+    dg_split_hint(msg);
+    if(lx->tok0&&lx->tok0line==lx->line){
+        int len=(int)(lx->p-lx->tok0); if(len<1) len=1;
+        dg_set(&g_dg.main,lx->source->s,lx->line,dg_bytecol(lx->buf,lx->tok0),len,"");
+    } else if(lx->tok0){
+        dg_set(&g_dg.main,lx->source->s,lx->tok0line,dg_bytecol(lx->buf,lx->tok0),1,"");
+        if(strstr(msg,"unfinished")) snprintf(g_dg.main.label,sizeof g_dg.main.label,"starts here and is never closed");
+    } else dg_set(&g_dg.main,lx->source->s,lx->line,0,0,"");
+    if(strstr(msg,"unfinished string")){
+        snprintf(g_dg.main.label,sizeof g_dg.main.label,"this text is never closed");
+        dg_help("put the closing quote on the same line - for text over several lines use [=[ ... ]=]");
+    }
+    if(strstr(msg,"is Lua syntax")&&!g_dg.main.label[0]) snprintf(g_dg.main.label,sizeof g_dg.main.label,"this is Lua, not LUC");
     luc_throw(mkobj(LT_STR,str_fromc(b)));
 }
 
@@ -740,7 +1234,7 @@ static Str *lx_long_string(Lexer *lx,int lvl){
 
 static int lx_scan(Lexer *lx,double *num,Str **str){
     for(;;){
-        if(lx->p>=lx->end) return TK_EOF;
+        if(lx->p>=lx->end){ lx->tok0=lx->end; lx->tok0line=lx->line; return TK_EOF; }
         char c=*lx->p;
         if(c=='\n'){ lx->line++; lx->p++; continue; }
         if(c==' '||c=='\t'||c=='\r'||c=='\f'||c=='\v'){ lx->p++; continue; }
@@ -755,6 +1249,7 @@ static int lx_scan(Lexer *lx,double *num,Str **str){
         }
         break;
     }
+    lx->tok0=lx->p; lx->tok0line=lx->line;
     char c=*lx->p;
 /* identifiers / keywords */
     if(isalpha((unsigned char)c)||c=='_'){
@@ -871,7 +1366,9 @@ static int lx_scan(Lexer *lx,double *num,Str **str){
         case '!': if(lx->p<lx->end&&*lx->p=='='){lx->p++;return TK_NE;} lex_error(lx,"unexpected '!' (not equal is '!=', negation is 'not')"); break;
         case '<': if(lx->p<lx->end&&*lx->p=='='){lx->p++;return TK_LE;} return '<';
         case '>': if(lx->p<lx->end&&*lx->p=='='){lx->p++;return TK_GE;} return '>';
-        case '+': if(lx->p<lx->end&&*lx->p=='='){lx->p++;return TK_ADDEQ;} return '+';
+        case '+': if(lx->p<lx->end&&*lx->p=='='){lx->p++;return TK_ADDEQ;}
+                  if(lx->p<lx->end&&*lx->p=='#'){lx->p++;return TK_CONCAT;}   /* +# joins strings */
+                  return '+';
         case '-': if(lx->p<lx->end&&*lx->p=='='){lx->p++;return TK_SUBEQ;} return '-';
         case '*': if(lx->p<lx->end&&*lx->p=='='){lx->p++;return TK_MULEQ;} return '*';
         case '/': if(lx->p<lx->end&&*lx->p=='='){lx->p++;return TK_DIVEQ;} return '/';
@@ -880,7 +1377,7 @@ static int lx_scan(Lexer *lx,double *num,Str **str){
             if(lx->p<lx->end&&*lx->p=='.'){
                 lx->p++;
                 if(lx->p<lx->end&&*lx->p=='.'){ lx->p++; return TK_DOTS; }
-                return TK_CONCAT;
+                lex_error(lx,"'..' is Lua syntax - LUC joins strings with '+#' (\"a\" +# \"b\")");
             }
             return '.';
         default: return (unsigned char)c;
@@ -888,20 +1385,54 @@ static int lx_scan(Lexer *lx,double *num,Str **str){
     return TK_EOF;
 }
 
+/* keep the stack of open blocks in step with the tokens: if/while/repeat/function/command
+   and a lone 'do' open one, 'end' closes it; create.function( is closed by its ')' */
+static void lx_track(Lexer *lx,int t){
+    int prev=lx->lasttok, opens=0;
+    lx->lasttok=t;
+    if(t=='('){ lx->pdepth++; return; }
+    if(t==')'){
+        lx->pdepth--;
+        if(lx->nopen>0&&lx->open[lx->nopen-1].paren&&lx->open[lx->nopen-1].paren==lx->pdepth+1) lx->nopen--;
+        return;
+    }
+    if(t==TK_WHILE||t==TK_REPEAT){ opens=1; lx->pendhdr++; }
+    else if(t==TK_DO){ if(lx->pendhdr>0) lx->pendhdr--; else opens=1; }
+    else if(t==TK_IF||t==TK_COMMAND) opens=1;
+    else if(t==TK_FUNCTION) opens=(prev=='.')?2:1;      /* create.function( */
+    else if(t==TK_END){
+        /* skip create.function( entries: they close with ')' */
+        if(lx->nopen>0&&!lx->open[lx->nopen-1].paren) lx->nopen--;
+        else if(lx->nopen==0&&!lx->strayend){ lx->strayend=lx->tok0; lx->strayline=lx->tok0line; }
+        return;
+    }
+    if(opens&&lx->nopen<64){
+        lx->open[lx->nopen].tok=t; lx->open[lx->nopen].line=lx->tok0line;
+        lx->open[lx->nopen].at=lx->tok0;
+        lx->open[lx->nopen].paren=opens==2?lx->pdepth+1:0;
+        lx->nopen++;
+    }
+}
 static void lx_next(Lexer *lx){
+    if(lx->tp){ lx->pe=lx->tp+lx->tlen; lx->peline=lx->tline; }
     lx->tline=lx->line;
     if(lx->has_ahead){
         lx->t=lx->at; lx->num=lx->anum; lx->str=lx->astr; lx->tline=lx->atline;
+        lx->tp=lx->ap; lx->tlen=lx->alen; lx->tpline=lx->apline;
         lx->has_ahead=0; return;
     }
     lx->t=lx_scan(lx,&lx->num,&lx->str);
     lx->tline=lx->line;
+    lx->tp=lx->tok0; lx->tlen=(int)(lx->p-lx->tok0); lx->tpline=lx->tok0line;
+    lx_track(lx,lx->t);
 }
 static int lx_peek(Lexer *lx){
     if(!lx->has_ahead){
         int sl=lx->line;
         lx->at=lx_scan(lx,&lx->anum,&lx->astr);
         lx->atline=lx->line; lx->has_ahead=1; (void)sl;
+        lx->ap=lx->tok0; lx->alen=(int)(lx->p-lx->tok0); lx->apline=lx->tok0line;
+        lx_track(lx,lx->at);
     }
     return lx->at;
 }
@@ -948,6 +1479,12 @@ struct Stat {
     struct { Expr **cond; Block **blk; int n,cap; } clauses;
     Block *elseblk;
     FuncBody *fb;
+    int is_preset;        /* `create preset`: moved to the top of its block (pure data) */
+    Str *waitfn;          /* connect(function.f): this line waits until `create function f` ran */
+    int waitline;         /* line of that `create function f` */
+    int predeclare;       /* `create function f` named by connect inside an earlier function body:
+                             f's variable exists (nil) from the top of the block */
+    int preslot;
 };
 
 /* AST lives until exit, compiled once */
@@ -971,6 +1508,7 @@ static void blk_add(Block *b,Stat *s){
 /* 8. PARSER  (tokens -> AST) */
 
 typedef struct { Lexer lx; int fndepth; int inkey; int strict;
+    int cfdepth;        /* inside create.function( ... ): ')' closes the body */
     int condition_eq;   /* permit single '=' as equality in if/while conditions */
     Str *makename;      /* `make <name>`: this chunk is a lib part */
     int nstats;         /* statements parsed (kept for diagnostics) */
@@ -978,16 +1516,90 @@ typedef struct { Lexer lx; int fndepth; int inkey; int strict;
     Str **getlist; int nget, getcap;   /* static `get` names (feeds `pack`) */
     int libs_on;        /* seen `import libs`: make/get/pack/command unlocked */
     int saw_nonlib;     /* seen anything but `import libs` (`make` placement) */
+    /* connect(function.x()) / connect(preset.x()): names to check / hoist */
+    Str **connfn; int *connfnline; int nconnfn, connfncap;
+    Str **connpre; int *connpreline; int nconnpre, connprecap;
+    Str **decfn; int ndecfn, decfncap;     /* every `create function` name seen */
+    Str **decpre; int ndecpre, decprecap;  /* every `create preset` name seen */
+    /* open blocks while parsing: which statement of each block we are in */
+    struct { struct Block *b; int idx; int fnd; } bst[200]; int bdepth;
+    struct ConnSite *sites; int nsites, sitecap;
 } Parser;
+
+/* one connect(function.f()) in the source, with the statement it sits in for every open block */
+typedef struct ConnSite { Str *name; int line; int fnd; int depth;
+    struct Block **blocks; int *idx; int *bfnd; } ConnSite;
 
 static Block *parse_block(Parser *ps);
 static void getlist_add(Parser *ps,Str *n);
 static Expr  *parse_expr(Parser *ps);
 
+static const char *tok2str(int t,char *buf);
 static void perr(Parser *ps,const char *fmt,...){
     char b[512],m[600]; va_list ap;
+    Lexer *lx=&ps->lx;
+    int endline=lx->tpline;
     va_start(ap,fmt); vsnprintf(b,sizeof b,fmt,ap); va_end(ap);
     snprintf(m,sizeof m,"%s:%d: %s",ps->lx.source->s,ps->lx.tline,b);
+    dg_begin(m,"syntax");
+    dg_split_hint(b);
+    for(int i=0;lx->tp&&i<lx->tlen;i++) if(lx->tp[i]=='\n') endline++;
+    if(lx->tp&&lx->tline>=lx->tpline&&lx->tline<=endline){
+        int len=lx->tlen; const char *nl=memchr(lx->tp,'\n',(size_t)(len>0?len:0));
+        if(nl) len=(int)(nl-lx->tp);
+        if(len<1) len=1;
+        dg_set(&g_dg.main,lx->source->s,lx->tpline,dg_bytecol(lx->buf,lx->tp),len,"");
+    } else dg_set(&g_dg.main,lx->source->s,lx->tline,0,0,"");
+    if(lx->t==TK_EOF&&lx->tp&&lx->tline>=lx->tpline&&lx->tline<=endline){
+        /* point just after the last code in the file, not at an empty last line */
+        const char *e=lx->tp; int ln=lx->tpline;
+        while(e>lx->buf&&(e[-1]==' '||e[-1]=='\t'||e[-1]=='\r'||e[-1]=='\n')){ if(e[-1]=='\n') ln--; e--; }
+        if(e>lx->buf) dg_set(&g_dg.main,lx->source->s,ln,dg_bytecol(lx->buf,e),1,"");
+        snprintf(g_dg.main.label,sizeof g_dg.main.label,"the file ends here");
+    }
+    {   /* "'X' expected near 'Y'" */
+        const char *ex=strstr(b,"' expected");
+        if(ex&&b[0]=='\''){
+            char want[40]; int n=(int)(ex-b-1); if(n>39) n=39; memcpy(want,b+1,(size_t)n); want[n]=0;
+            if(lx->t!=TK_EOF) snprintf(g_dg.main.label,sizeof g_dg.main.label,"expected '%s' before this",want);
+            if(!strcmp(want,"end")&&lx->nopen>0){
+                char kb[16]; int o=lx->nopen-1;
+                const char *kw=tok2str(lx->open[o].tok,kb);
+                g_dg.has2=1;
+                dg_set(&g_dg.second,lx->source->s,lx->open[o].line,dg_bytecol(lx->buf,lx->open[o].at),(int)strlen(kw),"");
+                snprintf(g_dg.second.label,sizeof g_dg.second.label,"this '%s' is never closed",kw);
+                dg_help("add 'end' to close the '%s' that starts on line %d",kw,lx->open[o].line);
+                if(lx->nopen>1) dg_note("%d blocks are still open here - every if / while / repeat / function needs its own 'end'",lx->nopen);
+            } else if(!strcmp(want,"end"))
+                dg_help("every if / while / repeat / function block ends with 'end'");
+            else if(!strcmp(want,"then")||!strcmp(want,"do")){
+                if(!strcmp(want,"then")) dg_help("an if needs 'then' after its condition: if score > 10 then");
+                else dg_help("loops need 'do' after the header: while x < 10 do / repeat 5 do / repeat v in list do");
+                if(lx->pe&&lx->peline<lx->tpline){       /* point at the end of the line it belongs on */
+                    g_dg.has2=1; g_dg.second=g_dg.main;
+                    snprintf(g_dg.second.label,sizeof g_dg.second.label,"the next line starts here");
+                    dg_set(&g_dg.main,lx->source->s,lx->peline,dg_bytecol(lx->buf,lx->pe)+1,1,"");
+                    snprintf(g_dg.main.label,sizeof g_dg.main.label,"'%s' is missing here",want);
+                }
+            }
+            else if(!strcmp(want,")")) dg_help("a '(' earlier on this line is never closed, or a ',' is missing between arguments");
+            else if(!strcmp(want,"]")) dg_help("a '[' is never closed, or a ',' is missing between items");
+            else if(!strcmp(want,"}")) dg_help("a '{' is never closed, or a ',' is missing between entries");
+            else if(!strcmp(want,"<eof>")){
+                if(lx->t==TK_END){
+                    snprintf(g_dg.main.label,sizeof g_dg.main.label,"this 'end' closes nothing");
+                    dg_help("remove it, or check the blocks above: one of them already has its 'end'");
+                } else dg_help("LUC expected the file to end here: a statement seems to be cut off or doubled");
+            }
+        } else if(!strncmp(b,"a name expected",15)){
+            snprintf(g_dg.main.label,sizeof g_dg.main.label,"a name was expected here");
+            if(lx->t>=TK_AND&&lx->t<TK_AND+NKW) dg_help("'%s' is a LUC keyword and cannot be used as a name - pick another name",kwnames[lx->t-TK_AND]);
+        } else if(strstr(b,"unexpected symbol")){
+            snprintf(g_dg.main.label,sizeof g_dg.main.label,"LUC did not expect this here");
+            dg_help("look just before it: a missing operator, ',' or quote is the usual cause");
+        }
+    }
+    if(strstr(b,"is Lua syntax")&&!g_dg.main.label[0]) snprintf(g_dg.main.label,sizeof g_dg.main.label,"this is Lua, not LUC");
     luc_throw(mkobj(LT_STR,str_fromc(m)));
 }
 static const char *tok2str(int t,char *buf){
@@ -995,7 +1607,7 @@ static const char *tok2str(int t,char *buf){
     switch(t){
         case TK_EOF:return "<eof>"; case TK_NAME:return "<name>";
         case TK_NUMBER:return "<number>"; case TK_STRING:return "<string>";
-        case TK_CONCAT:return ".."; case TK_DOTS:return "...";
+        case TK_CONCAT:return "+#"; case TK_DOTS:return "...";
         case TK_EQ:return "=="; case TK_NE:return "!=";
         case TK_LE:return "<="; case TK_GE:return ">=";
         case TK_ADDEQ:return "+="; case TK_SUBEQ:return "-=";
@@ -1003,27 +1615,39 @@ static const char *tok2str(int t,char *buf){
         default: return kwnames[t-TK_AND];
     }
 }
+/* the current token as written (a name, number or quoted text), else its symbol */
+static const char *tokdesc(Parser *ps,char *buf){
+    Lexer *lx=&ps->lx;
+    if((lx->t==TK_NAME||lx->t==TK_NUMBER||lx->t==TK_STRING)&&lx->tp&&lx->tlen>0){
+        int n=lx->tlen; const char *nl=memchr(lx->tp,'\n',(size_t)n);
+        if(nl) n=(int)(nl-lx->tp);
+        if(n>24){ memcpy(buf,lx->tp,21); memcpy(buf+21,"...",4); }
+        else { memcpy(buf,lx->tp,(size_t)n); buf[n]=0; }
+        return buf;
+    }
+    return tok2str(lx->t,buf);
+}
 static void expect(Parser *ps,int t){
-    char b1[8],b2[8];
-    if(ps->lx.t!=t) perr(ps,"'%s' expected near '%s'",tok2str(t,b1),tok2str(ps->lx.t,b2));
+    char b1[8],b2[32];
+    if(ps->lx.t!=t) perr(ps,"'%s' expected near '%s'",tok2str(t,b1),tokdesc(ps,b2));
     lx_next(&ps->lx);
 }
 static int opt(Parser *ps,int t){ if(ps->lx.t==t){ lx_next(&ps->lx); return 1; } return 0; }
 static Str *expect_name(Parser *ps){
-    char b[8];
-    if(ps->lx.t!=TK_NAME) perr(ps,"<name> expected near '%s'",tok2str(ps->lx.t,b));
+    char b[32];
+    if(ps->lx.t!=TK_NAME) perr(ps,"a name expected near '%s'",tokdesc(ps,b));
     Str *s=ps->lx.str; lx_next(&ps->lx); return s;
 }
 
 /* After '.'/':' allow keywords, so t.create works */
 static Str *expect_kwname(Parser *ps){
-    char b[8];
+    char b[32];
     if(ps->lx.t==TK_NAME){ Str *s=ps->lx.str; lx_next(&ps->lx); return s; }
     if(ps->lx.t>=TK_AND && ps->lx.t<TK_AND+NKW){
         Str *s=str_fromc(kwnames[ps->lx.t-TK_AND]);
         lx_next(&ps->lx); return s;
     }
-    perr(ps,"<name> expected near '%s'",tok2str(ps->lx.t,b));
+    perr(ps,"a name expected near '%s'",tokdesc(ps,b));
     return str_fromc("");
 }
 
@@ -1080,15 +1704,78 @@ static void parse_args(Parser *ps,Expr *call){
     }
     if(ps->lx.t=='{'||ps->lx.t=='['){ el_add(&call->args,parse_expr(ps)); return; }
     expect(ps,'(');
-    if(ps->lx.t!=')') do{ el_add(&call->args,parse_expr(ps)); }while(opt(ps,','));
+    /* inside (...) a ':' is a method call again, even within t[...] or a dict key */
+    { int ik=ps->inkey; ps->inkey=0;
+      if(ps->lx.t!=')') do{ el_add(&call->args,parse_expr(ps)); }while(opt(ps,','));
+      ps->inkey=ik; }
     expect(ps,')');
+}
+
+static void namelist_add(Str ***arr,int **lines,int *n,int *cap,Str *s,int line){
+    if(*n>=*cap){
+        *cap=*cap?*cap*2:16;
+        *arr=(Str**)lrealloc(*arr,sizeof(Str*)*(size_t)*cap);
+        if(lines) *lines=(int*)lrealloc(*lines,sizeof(int)*(size_t)*cap);
+    }
+    (*arr)[*n]=s; if(lines) (*lines)[*n]=line; (*n)++;
+}
+static int namelist_has(Str **arr,int n,Str *s){
+    for(int i=0;i<n;i++) if(arr[i]->len==s->len&&!memcmp(arr[i]->s,s->s,(size_t)s->len)) return 1;
+    return 0;
+}
+static void parse_args(Parser *ps,Expr *call);
+
+/* connect(preset.name(...)) / connect(function.name(...)): use a preset or a function
+   that is created further down the file. Presets always sit at the top of their block;
+   functions named here are moved to the top of their block too (see comp_block). */
+static Expr *parse_connect(Parser *ps,int line){
+    int isfn = (ps->lx.t==TK_FUNCTION);
+    lx_next(&ps->lx);                                   /* function / preset */
+    if(ps->lx.t!='.') perr(ps,"connect(%s.name()) - expected '.' after '%s'",isfn?"function":"preset",isfn?"function":"preset");
+    lx_next(&ps->lx);
+    Str *n=expect_name(ps);
+    if(ps->lx.t!='(')
+        perr(ps,"connect(%s.%s()) - add () after the name",isfn?"function":"preset",n->s);
+    Expr *call=new_expr(E_CALL,line);
+    if(isfn){
+        /* callee: (f or __connect_missing("f", line)) -> a clear error instead of "call nil" */
+        Expr *fnm=new_expr(E_NAME,line); fnm->name=n;
+        Expr *miss=new_expr(E_CALL,line); miss->a=new_expr(E_NAME,line); miss->a->name=str_fromc("__connect_missing");
+        Expr *a1=new_expr(E_STR,line); a1->str=n; el_add(&miss->args,a1);
+        Expr *a2=new_expr(E_NUM,line); a2->num=line; el_add(&miss->args,a2);
+        Expr *orx=new_expr(E_OR,line); orx->a=fnm; orx->b=miss;
+        call->a=orx;
+        namelist_add(&ps->connfn,&ps->connfnline,&ps->nconnfn,&ps->connfncap,n,line);
+        if(ps->nsites>=ps->sitecap){
+            ps->sitecap=ps->sitecap?ps->sitecap*2:16;
+            ps->sites=(ConnSite*)lrealloc(ps->sites,sizeof(ConnSite)*(size_t)ps->sitecap);
+        }
+        ConnSite *cs=&ps->sites[ps->nsites++];
+        cs->name=n; cs->line=line; cs->fnd=ps->fndepth; cs->depth=ps->bdepth;
+        cs->blocks=(struct Block**)anew(sizeof(struct Block*)*(size_t)(ps->bdepth+1));
+        cs->idx=(int*)anew(sizeof(int)*(size_t)(ps->bdepth+1));
+        cs->bfnd=(int*)anew(sizeof(int)*(size_t)(ps->bdepth+1));
+        for(int i=0;i<ps->bdepth;i++){ cs->blocks[i]=ps->bst[i].b; cs->idx[i]=ps->bst[i].idx; cs->bfnd[i]=ps->bst[i].fnd; }
+    }else{
+        /* __presets is the registry filled by __preset (immune to a local named 'preset') */
+        Expr *reg=new_expr(E_NAME,line); reg->name=str_fromc("__presets");
+        Expr *ix=new_expr(E_INDEX,line); ix->a=reg; ix->b=new_expr(E_STR,line); ix->b->str=n;
+        call->a=ix;
+        namelist_add(&ps->connpre,&ps->connpreline,&ps->nconnpre,&ps->connprecap,n,line);
+    }
+    parse_args(ps,call);
+    if(ps->lx.t==',') perr(ps,"connect() takes one %s call: connect(%s.%s())",isfn?"function":"preset",isfn?"function":"preset",n->s);
+    expect(ps,')');
+    return call;
 }
 
 static Expr *parse_primary(Parser *ps){
     int line=ps->lx.tline;
     if(ps->lx.t=='('){
         lx_next(&ps->lx);
+        int ik=ps->inkey; ps->inkey=0;     /* t[(obj:m())] is a method call, not a slice */
         Expr *e=parse_expr(ps);
+        ps->inkey=ik;
         expect(ps,')');
 /* Parens truncate to one value */
         if(e->k==E_CALL||e->k==E_METHCALL||e->k==E_VARARG){
@@ -1097,10 +1784,19 @@ static Expr *parse_primary(Parser *ps){
         return e;
     }
     if(ps->lx.t==TK_NAME){
-        Expr *e=new_expr(E_NAME,line); e->name=ps->lx.str; lx_next(&ps->lx); return e;
+        Str *nm=ps->lx.str;
+        Expr *e=new_expr(E_NAME,line); e->name=nm; lx_next(&ps->lx);
+        if(nm->len==7&&!memcmp(nm->s,"connect",7)&&ps->lx.t=='('){
+            int nx=lx_peek(&ps->lx);
+            if(nx==TK_FUNCTION||(nx==TK_NAME&&ps->lx.astr&&!strcmp(ps->lx.astr->s,"preset"))){
+                lx_next(&ps->lx);                           /* ( */
+                return parse_connect(ps,line);
+            }
+        }
+        return e;
     }
-    char b[8];
-    perr(ps,"unexpected symbol near '%s'",tok2str(ps->lx.t,b));
+    char b[32];
+    perr(ps,"unexpected symbol near '%s'",tokdesc(ps,b));
     return NULL;
 }
 
@@ -1214,6 +1910,32 @@ static Expr *parse_simple(Parser *ps){
             lx_next(&ps->lx);
             e=new_expr(E_FUNC,line); e->fb=parse_funcbody(ps,NULL,0,0);
             return parse_postfix(ps,e); }
+        case TK_CREATE: {
+            /* create.function( statements ) : a function written in place.
+               Its arguments, if any, are in '...'. */
+            char b[8];
+            if(lx_peek(&ps->lx)!='.')
+                perr(ps,"'create' makes a variable and starts a line; in an expression write create.function( ... )");
+            lx_next(&ps->lx); lx_next(&ps->lx);                 /* create . */
+            if(ps->lx.t!=TK_FUNCTION)
+                perr(ps,"create.%s is not a thing - did you mean create.function( ... )?",
+                     ps->lx.t==TK_NAME?ps->lx.str->s:tok2str(ps->lx.t,b));
+            lx_next(&ps->lx);
+            if(ps->lx.t!='(') perr(ps,"create.function needs '(' - create.function( your code )");
+            lx_next(&ps->lx);
+            FuncBody *fb=(FuncBody*)anew(sizeof(FuncBody));
+            fb->name=NULL; fb->line=line; fb->is_command=0; fb->isvararg=1;
+            fb->params=(Str**)anew(sizeof(Str*)*4);
+            int ik=ps->inkey; ps->inkey=0;
+            ps->fndepth++; ps->cfdepth++;
+            fb->body=parse_block(ps);
+            if(ps->lx.t!=')')
+                perr(ps,"create.function( from line %d is missing its ')' (found '%s')",line,tok2str(ps->lx.t,b));
+            lx_next(&ps->lx);
+            ps->cfdepth--; ps->fndepth--;
+            ps->inkey=ik;
+            e=new_expr(E_FUNC,line); e->fb=fb;
+            return parse_postfix(ps,e); }
         case TK_STRING: {
             e=new_expr(E_STR,line); e->str=ps->lx.str; lx_next(&ps->lx);
             return parse_postfix(ps,e); }
@@ -1304,6 +2026,8 @@ static void clause_add(Stat *s,Expr *c,Block *b){
 static int block_follow(int t){
     return t==TK_EOF||t==TK_END||t==TK_ELSE||t==TK_ELSEIF;
 }
+/* block end for this parser: also ')' while inside create.function( ... ) */
+#define BLK_END(ps) (block_follow((ps)->lx.t)||((ps)->lx.t==')'&&(ps)->cfdepth>0))
 
 /* Shared fn/command def; iscmd=1 bans direct return (see S_RETURN) */
 static Stat *parse_named_func(Parser *ps,int line,int iscmd){
@@ -1356,7 +2080,7 @@ static Expr *maybe_bare_call(Parser *ps,Expr *e,int line){
         Expr *c=new_expr(E_CALL,line); c->a=e;
         do{ el_add(&c->args,parse_expr(ps)); }while(opt(ps,','));
         if(opt(ps,';')){}
-        else if(ps->lx.t!=TK_DO && ps->lx.t!=':' && ps->lx.tline==line && !block_follow(ps->lx.t) && ps->lx.t!=TK_EOF)
+        else if(ps->lx.t!=TK_DO && ps->lx.t!=':' && ps->lx.tline==line && !BLK_END(ps) && ps->lx.t!=TK_EOF)
             perr(ps,"unexpected text after arguments (one statement per line)");
         return c;
     }
@@ -1426,6 +2150,106 @@ static Str *repeat_alias(Parser *ps,Expr *e,Expr **base){
       if(!ok) perr(ps,"repeat index must be a plain name, got \"%s\"", al->s); }
     *base=num;
     return al;
+}
+
+/* ---- create preset NAME() ... end -------------------------------------------------
+   A named block of "key: value" lines. No code runs inside: each line is read as text.
+   Values: "quoted" text keeps spaces/commas exactly; true/false become booleans; plain
+   decimal numbers become numbers; everything else (0x00ff00, Shop 1/2, #fff) is text.
+   One trailing comma is ignored. Blank lines and -- comments are skipped.
+   Compiles to:  create NAME = __preset("NAME", [k1, v1, k2, v2, ...])                 */
+static Expr *preset_value(Parser *ps,const char *s,const char *e,int line){
+    Expr *x;
+    if(e-s>=2 && (s[0]=='"'||s[0]=='\'') && e[-1]==s[0]){
+        char q=s[0]; size_t n=0; char *b=(char*)lmalloc((size_t)(e-s)+1);
+        const char *p=s+1;
+        while(p<e-1){
+            if(*p=='\\' && p+1<e-1){
+                p++;
+                switch(*p){ case 'n': b[n++]='\n'; break; case 't': b[n++]='\t'; break;
+                            case 'r': b[n++]='\r'; break; default: b[n++]=*p; break; }
+                p++; continue;
+            }
+            if(*p==q){ free(b); ps->lx.tline=line; perr(ps,"unescaped %c inside a quoted preset value (use \\%c)",q,q); }
+            b[n++]=*p++;
+        }
+        x=new_expr(E_STR,line); x->str=str_new(b,(int)n); free(b);
+        return x;
+    }
+    if(e>s && e[-1]==','){ e--; while(e>s&&(e[-1]==' '||e[-1]=='\t')) e--; }
+    size_t len=(size_t)(e-s);
+    if(len==4&&!memcmp(s,"true",4)) return new_expr(E_TRUE,line);
+    if(len==5&&!memcmp(s,"false",5)) return new_expr(E_FALSE,line);
+    if(len>0 && len<64){
+        const char *d=s; if(*d=='-'||*d=='+') d++;
+        int hex=(d+1<e && d[0]=='0' && (d[1]=='x'||d[1]=='X'));
+        if(!hex && d<e && ((*d>='0'&&*d<='9')||(*d=='.'&&d+1<e&&d[1]>='0'&&d[1]<='9'))){
+            char tmp[64]; char *end; memcpy(tmp,s,len); tmp[len]=0;
+            double v=strtod(tmp,&end);
+            if(*end==0){ x=new_expr(E_NUM,line); x->num=v; return x; }
+        }
+    }
+    x=new_expr(E_STR,line); x->str=str_new(s,(int)len);
+    return x;
+}
+
+static Stat *parse_preset(Parser *ps,Str *name,int line){
+    Lexer *lx=&ps->lx;
+    if(lx->t!='(') perr(ps,"expected '()' after 'create preset %s'",name->s);
+    lx_next(lx);
+    if(lx->t!=')') perr(ps,"a preset has no parameters: write create preset %s()",name->s);
+    if(lx->has_ahead) perr(ps,"internal: preset reader out of sync");
+    const char *p=lx->p;
+    int ln=lx->line;
+    while(p<lx->end&&(*p==' '||*p=='\t'||*p=='\r')) p++;
+    if(p<lx->end&&*p!='\n'&&!(*p=='-'&&p+1<lx->end&&p[1]=='-'))
+        perr(ps,"put the lines of preset %s below 'create preset %s()', one 'key: value' per line",name->s,name->s);
+    while(p<lx->end&&*p!='\n') p++;
+    Expr *lst=new_expr(E_LIST,line);
+    int found=0, nkeys=0;
+    while(p<lx->end){
+        p++; ln++;                                   /* past the '\n' */
+        const char *s=p; while(p<lx->end&&*p!='\n') p++;
+        const char *e=p;
+        while(s<e&&(*s==' '||*s=='\t')) s++;
+        while(e>s&&(e[-1]==' '||e[-1]=='\t'||e[-1]=='\r')) e--;
+        if(s==e) continue;
+        if(e-s>=2&&s[0]=='-'&&s[1]=='-') continue;
+        if(e-s>=3&&!memcmp(s,"end",3)&&(e-s==3||s[3]==' '||s[3]=='\t'||(s[3]=='-'&&e-s>4&&s[4]=='-'))){
+            found=1; lx->p=s+3; lx->line=ln; break;
+        }
+        /* key: up to the first ':' (a "quoted key" may contain ':') */
+        const char *ks=s,*ke,*c;
+        if(*s=='"'||*s=='\''){
+            const char *q=s+1; while(q<e&&*q!=*s) q++;
+            if(q>=e){ lx->tline=ln; perr(ps,"preset %s: unclosed quote in key",name->s); }
+            ks=s+1; ke=q; c=q+1; while(c<e&&(*c==' '||*c=='\t')) c++;
+            if(c>=e||*c!=':'){ lx->tline=ln; perr(ps,"preset %s: expected 'key: value'",name->s); }
+        }else{
+            c=s; while(c<e&&*c!=':') c++;
+            if(c>=e){ lx->tline=ln; perr(ps,"preset %s: expected 'key: value' (no ':' on this line)",name->s); }
+            ke=c; while(ke>ks&&(ke[-1]==' '||ke[-1]=='\t')) ke--;
+        }
+        if(ke==ks){ lx->tline=ln; perr(ps,"preset %s: missing key before ':'",name->s); }
+        const char *vs=c+1; while(vs<e&&(*vs==' '||*vs=='\t')) vs++;
+        Expr *k=new_expr(E_STR,ln); k->str=str_new(ks,(int)(ke-ks));
+        fl_add(&lst->fields,NULL,k);
+        fl_add(&lst->fields,NULL,preset_value(ps,vs,e,ln));
+        nkeys++;
+    }
+    if(!found){ lx->tline=line; perr(ps,"preset %s has no 'end'",name->s); }
+    (void)nkeys;
+    lx_next(lx);                                     /* token after 'end' */
+    Stat *st=new_stat(S_LOCAL,line);
+    st->names=(Str**)anew(sizeof(Str*)); st->names[0]=name; st->nnames=1;
+    Expr *fn=new_expr(E_NAME,line); fn->name=str_fromc("__preset");
+    Expr *an=new_expr(E_STR,line); an->str=name;
+    Expr *call=new_expr(E_CALL,line); call->a=fn;
+    el_add(&call->args,an); el_add(&call->args,lst);
+    el_add(&st->rhs,call);
+    st->is_preset=1;
+    namelist_add(&ps->decpre,NULL,&ps->ndecpre,&ps->decprecap,name,line);
+    return st;
 }
 
 static Stat *parse_statement(Parser *ps){
@@ -1559,10 +2383,24 @@ static Stat *parse_statement(Parser *ps){
             return s; }
 
         case TK_CREATE: {
+            if(lx_peek(&ps->lx)=='.'){                    /* create.function( ... )() on its own */
+                Expr *e=parse_simple(ps);
+                if(e->k!=E_CALL&&e->k!=E_METHCALL)
+                    perr(ps,"create.function( ... ) on its own line does nothing - keep it: create f = create.function( ... ), or pass it: bot.allowed(\"general\", create.function( ... ))");
+                Stat *s=new_stat(S_CALL,line); s->e1=e;
+                return s;
+            }
             lx_next(&ps->lx);
+            /* create preset NAME() ... end  ('preset' is only special right here) */
+            if(ps->lx.t==TK_NAME&&ps->lx.str&&!strcmp(ps->lx.str->s,"preset")&&lx_peek(&ps->lx)==TK_NAME){
+                lx_next(&ps->lx);
+                Str *pn=expect_name(ps);
+                return parse_preset(ps,pn,line);
+            }
             if(opt(ps,TK_FUNCTION)){
                 Stat *s=new_stat(S_LOCALFUNC,line);
                 Str *n=expect_name(ps);
+                namelist_add(&ps->decfn,NULL,&ps->ndecfn,&ps->decfncap,n,line);
                 s->names=(Str**)anew(sizeof(Str*)); s->names[0]=n; s->nnames=1;
                 s->fb=parse_funcbody(ps,n,0,0);
                 return s;
@@ -1725,7 +2563,7 @@ static Stat *parse_statement(Parser *ps){
         case TK_RETURN: {
             Stat *s=new_stat(S_RETURN,line);
             lx_next(&ps->lx);
-            if(!block_follow(ps->lx.t) && ps->lx.t!=';')
+            if(!BLK_END(ps) && ps->lx.t!=';')
                 do{ el_add(&s->rhs,parse_expr(ps)); }while(opt(ps,','));
             opt(ps,';');
             return s; }
@@ -1777,7 +2615,7 @@ static void getlist_add(Parser *ps,Str *n){
 
 static int is_reserved_libname(Str *n){
     const char *s=n?n->s:"";
-    return !strcmp(s,"__exports")||!strcmp(s,"__get")||!strcmp(s,"__pack")||
+    return !strcmp(s,"__exports")||!strcmp(s,"__get")||!strcmp(s,"__pack")||!strcmp(s,"__preset")||!strcmp(s,"__presets")||!strcmp(s,"__connect_missing")||
            !strcmp(s,"__import_from")||!strcmp(s,"__import");
 }
 
@@ -1809,13 +2647,18 @@ static void maybe_export(Parser *ps,Block *b,Stat *s,int line){
     }
 }
 
+static void connect_wait(Parser *ps,Block *b);
 static Block *parse_block(Parser *ps){
     Block *b=(Block*)anew(sizeof(Block));
     int saved_top=ps->intop;
     ps->intop=(ps->fndepth==0 && !ps->topdone);
     if(ps->intop) ps->topdone=1;
-    while(!block_follow(ps->lx.t)){
+    if(ps->bdepth>=200) perr(ps,"blocks nested too deeply");
+    int mylevel=ps->bdepth++;
+    ps->bst[mylevel].b=b; ps->bst[mylevel].fnd=ps->fndepth;
+    while(!BLK_END(ps)){
         int isret = (ps->lx.t==TK_RETURN);
+        ps->bst[mylevel].idx=b->n;
         Stat *s=parse_statement(ps);
         if(s){ blk_add(b,s); maybe_export(ps,b,s,s->line);
             if(!(s->k==S_DO && s->is_libs_import)) ps->saw_nonlib=1; }
@@ -1823,14 +2666,72 @@ static Block *parse_block(Parser *ps){
         if(isret) break;
     }
     ps->intop=saved_top;
+    ps->bdepth=mylevel;
+    connect_wait(ps,b);            /* before presets move: it uses statement indexes */
+    /* presets are plain data: run them before anything else in the block */
+    { int np=0;
+      for(int i=0;i<b->n;i++) if(b->s[i]->is_preset) np++;
+      if(np>0&&np<b->n){
+          Stat **o=(Stat**)anew(sizeof(Stat*)*(size_t)b->n); int k=0;
+          for(int i=0;i<b->n;i++) if(b->s[i]->is_preset) o[k++]=b->s[i];
+          for(int i=0;i<b->n;i++) if(!b->s[i]->is_preset) o[k++]=b->s[i];
+          memcpy(b->s,o,sizeof(Stat*)*(size_t)b->n);
+      } }
     return b;
+}
+
+/* connect(function.f()): the statement of this block that holds the call waits and runs
+   right after `create function f` (when f is created further down in this block).
+   Calls inside a function body don't wait: they run when that function runs. */
+static void connect_wait(Parser *ps,Block *b){
+    if(ps->nsites==0) return;
+    int *target=NULL; int any=0;
+    for(int j=0;j<b->n;j++){
+        Stat *d=b->s[j];
+        if(d->k!=S_LOCALFUNC) continue;
+        for(int k=0;k<ps->nsites;k++){
+            ConnSite *cs=&ps->sites[k];
+            Str *nm=d->names[0];
+            if(cs->name->len!=nm->len||memcmp(cs->name->s,nm->s,(size_t)nm->len)) continue;
+            int L=-1;
+            for(int q=0;q<cs->depth;q++) if(cs->blocks[q]==b){ L=q; break; }
+            if(L<0) continue;
+            int i=cs->idx[L];
+            if(cs->fnd!=cs->bfnd[L]){                       /* inside a function body: no wait, */
+                if(i<j){                                    /* but that body must see f */
+                    int dup=0;
+                    for(int z=0;z<j;z++) if(b->s[z]->predeclare&&b->s[z]->names[0]->len==nm->len&&
+                                            !memcmp(b->s[z]->names[0]->s,nm->s,(size_t)nm->len)) dup=1;
+                    if(!dup) d->predeclare=1;
+                }
+                continue;
+            }
+            if(i>=j) continue;                             /* f already exists there */
+            if(!target){ target=(int*)anew(sizeof(int)*(size_t)b->n); for(int z=0;z<b->n;z++) target[z]=-1; }
+            if(target[i]<j){ target[i]=j; b->s[i]->waitfn=nm; b->s[i]->waitline=d->line; }
+            any=1;
+        }
+    }
+    if(!any) return;
+    for(int i=0;i<b->n;i++) if(target[i]>=0 && b->s[i]->k==S_RETURN){
+        ps->lx.tline=b->s[i]->line;
+        perr(ps,"'return' can't wait for function %s - write 'create function %s' above this line",
+             b->s[i]->waitfn->s,b->s[i]->waitfn->s);
+    }
+    Stat **o=(Stat**)anew(sizeof(Stat*)*(size_t)b->n); int n=0;
+    for(int j=0;j<b->n;j++){
+        if(target[j]>=0) continue;
+        o[n++]=b->s[j];
+        for(int i=0;i<j;i++) if(target[i]==j) o[n++]=b->s[i];
+    }
+    memcpy(b->s,o,sizeof(Stat*)*(size_t)b->n);
 }
 
 /* 9. BYTECODE (opcodes in luc.h) */
 
 /* 10. COMPILER (AST -> bytecode) */
 
-typedef struct { Str *name; int captured; } LocalVar;  /* captured: some closure holds it as an upvalue */
+typedef struct { Str *name; int captured; int dbg; } LocalVar;  /* dbg: index in p->locv */  /* captured: some closure holds it as an upvalue */
 typedef struct BlockCnt {
     struct BlockCnt *prev;
     int firstlocal, isloop;
@@ -1849,10 +2750,31 @@ typedef struct FuncState {
     int is_command;   /* inside `command` body: direct `return` is forbidden */
 } FuncState;
 
+/* Names created by lines that wait for connect(function.f): until such a line has been
+   compiled, using the name would silently read a global, so it is an error instead. */
+static struct { Str *name; Str *fn; int line, fnline; } g_waitnames[256];
+static int g_nwait=0;
+static void wait_check(FuncState *fs,Str *n,int line){
+    for(int i=0;i<g_nwait;i++){
+        Str *w=g_waitnames[i].name;
+        if(w->len==n->len&&!memcmp(w->s,n->s,(size_t)n->len)){
+            char m[500];
+            snprintf(m,sizeof m,"%s:%d: '%s' is created on line %d, and that line waits for "
+                     "connect(function.%s) until 'create function %s' (line %d) - use '%s' below that",
+                     fs->source->s,line,n->s,g_waitnames[i].line,g_waitnames[i].fn->s,
+                     g_waitnames[i].fn->s,g_waitnames[i].fnline,n->s);
+            luc_throw(mkobj(LT_STR,str_fromc(m)));
+        }
+    }
+}
+
 static void cerror(FuncState *fs,int line,const char *fmt,...){
     char b[400],m[500]; va_list ap;
     va_start(ap,fmt); vsnprintf(b,sizeof b,fmt,ap); va_end(ap);
     snprintf(m,sizeof m,"%s:%d: %s",fs->source->s,line,b);
+    dg_begin(m,"compile");
+    dg_split_hint(b);
+    dg_set(&g_dg.main,fs->source->s,line,0,0,"");
     luc_throw(mkobj(LT_STR,str_fromc(m)));
 }
 
@@ -1900,6 +2822,15 @@ static int newlocal(FuncState *fs,Str *name){
     if(fs->nlocals>=LUC_MAXREG-4) cerror(fs,fs->line,"too many local variables");
     fs->locals[fs->nlocals].name=name;
     fs->locals[fs->nlocals].captured=0;
+    {   Proto *p=fs->p;                      /* debug name, for "local 'x'" in errors */
+        if(p->nlocv==p->locvcap){
+            p->locvcap=p->locvcap?p->locvcap*2:8;
+            p->locv=(LocVarInfo*)lrealloc(p->locv,sizeof(LocVarInfo)*(size_t)p->locvcap);
+        }
+        p->locv[p->nlocv].name=name; p->locv[p->nlocv].reg=fs->nlocals;
+        p->locv[p->nlocv].startpc=p->ncode; p->locv[p->nlocv].endpc=-1;
+        fs->locals[fs->nlocals].dbg=p->nlocv++;
+    }
     checkreg(fs,fs->nlocals+1);
     return fs->nlocals++;
 }
@@ -1935,6 +2866,8 @@ static void leaveblock(FuncState *fs,int line){
     int cap=0;
     for(int i=bl->firstlocal;i<fs->nlocals;i++) if(fs->locals[i].captured){ cap=1; break; }
     if(cap) emit(fs,I_ABC(OP_CLOSE,bl->firstlocal,0,0),line);
+    for(int i=bl->firstlocal;i<fs->nlocals;i++)
+        if(fs->locals[i].dbg>=0&&fs->locals[i].dbg<fs->p->nlocv) fs->p->locv[fs->locals[i].dbg].endpc=fs->p->ncode;
     fs->nlocals=bl->firstlocal; fs->freereg=fs->nlocals; fs->bl=bl->prev;
 }
 static void patch_breaks(FuncState *fs,BlockCnt *bl,int target){
@@ -2093,6 +3026,7 @@ static void exprd(FuncState *fs,Expr *e,int reg){
             if(r>=0){ if(r!=reg) emit(fs,I_ABC(OP_MOVE,reg,r,0),e->line); break; }
             int u=findupval(fs,e->name);
             if(u>=0){ emit(fs,I_ABC(OP_GETUPVAL,reg,u,0),e->line); break; }
+            if(g_nwait) wait_check(fs,e->name,e->line);
             emit(fs,I_ABx(OP_GETGLOBAL,reg,addkstr(fs,e->name)),e->line);
             break; }
         case E_INDEX: {
@@ -2227,6 +3161,7 @@ static void store_to(FuncState *fs,Expr *lhs,int valreg,int line){
         if(r>=0){ if(r!=valreg) emit(fs,I_ABC(OP_MOVE,r,valreg,0),line); return; }
         int u=findupval(fs,lhs->name);
         if(u>=0){ emit(fs,I_ABC(OP_SETUPVAL,valreg,u,0),line); return; }
+        if(g_nwait) wait_check(fs,lhs->name,line);
         emit(fs,I_ABx(OP_SETGLOBAL,valreg,addkstr(fs,lhs->name)),line);
         return;
     }
@@ -2256,7 +3191,7 @@ static void comp_stat(FuncState *fs,Stat *s){
             fs->freereg=fs->nlocals;
             break; }
         case S_LOCALFUNC: {
-            int r=newlocal(fs,s->names[0]);
+            int r=s->predeclare ? s->preslot : newlocal(fs,s->names[0]);
             fs->freereg=fs->nlocals;
             Expr fe; memset(&fe,0,sizeof fe);
             fe.k=E_FUNC; fe.line=s->line; fe.fb=s->fb;
@@ -2458,7 +3393,33 @@ static void comp_stat(FuncState *fs,Stat *s){
 }
 
 static void comp_block(FuncState *fs,Block *b){
-    for(int i=0;i<b->n;i++) comp_stat(fs,b->s[i]);
+    int base=g_nwait;
+    for(int i=0;i<b->n;i++){                   /* connect(function.f) inside earlier bodies */
+        Stat *s=b->s[i];
+        if(s->predeclare && s->k==S_LOCALFUNC){
+            s->preslot=newlocal(fs,s->names[0]);
+            emit(fs,I_ABC(OP_LOADNIL,s->preslot,0,0),s->line);
+            fs->freereg=fs->nlocals;
+        }
+    }
+    for(int i=0;i<b->n;i++){
+        Stat *s=b->s[i];
+        if(s->waitfn && s->k==S_LOCAL)
+            for(int j=0;j<s->nnames&&g_nwait<256;j++){
+                g_waitnames[g_nwait].name=s->names[j]; g_waitnames[g_nwait].fn=s->waitfn;
+                g_waitnames[g_nwait].line=s->line; g_waitnames[g_nwait].fnline=s->waitline; g_nwait++;
+            }
+    }
+    for(int i=0;i<b->n;i++){
+        Stat *s=b->s[i];
+        if(s->waitfn && s->k==S_LOCAL){          /* its turn: the names become real */
+            for(int j=0;j<s->nnames;j++)
+                for(int q=base;q<g_nwait;q++)
+                    if(g_waitnames[q].name==s->names[j]){ g_waitnames[q]=g_waitnames[--g_nwait]; break; }
+        }
+        comp_stat(fs,s);
+    }
+    g_nwait=base;
 }
 
 static Proto *compile_proto(FuncState *parent,FuncBody *fb,Str *source,int karatsuba,int strict,int mkmod){
@@ -2497,6 +3458,12 @@ static Proto *compile_proto(FuncState *parent,FuncBody *fb,Str *source,int karat
         emit(&fs,I_ABC(OP_RETURN,base,2,0),fb->line);
     } else emit(&fs,I_ABC(OP_RETURN,0,1,0),fb->line);
     if(fs.p->maxstack<2) fs.p->maxstack=2;
+    fs.p->linedef=fb->line;
+    for(int i=0;i<fs.p->nlocv;i++) if(fs.p->locv[i].endpc<0) fs.p->locv[i].endpc=fs.p->ncode;
+    if(fs.p->nup>0){
+        fs.p->upnm=(Str**)lcalloc(sizeof(Str*)*(size_t)fs.p->nup);
+        for(int i=0;i<fs.p->nup;i++) fs.p->upnm[i]=fs.upnames[i];
+    }
 #ifdef LUC_DISASM
     if(getenv("LUC_DIS")){
         static const char *nm[]={"MOVE","LOADK","LOADNIL","LOADBOOL","GETGLOBAL","SETGLOBAL","GETUPVAL","SETUPVAL","GETTABLE","SETTABLE","NEWTABLE","SETLIST","SELF","ADD","SUB","MUL","DIV","MOD","POW","UNM","NOT","LEN","CONCAT","EQ","NE","LT","LE","GT","GE","IN","JMP","JMPIF","JMPIFNOT","CALL","RETURN","CLOSURE","VARARG","CLOSE","FORPREP","FORLOOP","TFORLOOP","SLICE","NEXT","APPEND","ADDEQ","SUBEQ","MULEQ","DIVEQ","LOADKA","LOADKC","EQJ","NEJ","LTJ","LEJ","GTJ","GEJ","LOADKG","LOADKS","?","?","?","?","?","?","?","?","?","?","?","?","?","?","?","?","?","?"};
@@ -2511,6 +3478,7 @@ static Proto *compile_proto(FuncState *parent,FuncBody *fb,Str *source,int karat
 /* Compile chunk to main closure */
 Closure *luc_compile(const char *src,int len,const char *chunkname){
     Parser ps; memset(&ps,0,sizeof ps);
+    luc_dg_add_source(chunkname,src,len);           /* for the code shown in error reports */
     int karatsuba=0, strict=0, ndir=0;
     /* !karatsuba/!strict: leading lines only, one per line */
     for(;;){
@@ -2541,11 +3509,19 @@ Closure *luc_compile(const char *src,int len,const char *chunkname){
         ndir++;   /* each directive eats exactly one source line */
     }
     ps.strict=strict; ps.lx.strict=strict;
-    ps.lx.p=src; ps.lx.end=src+len; ps.lx.line=1+ndir;
+    ps.lx.p=src; ps.lx.end=src+len; ps.lx.line=1+ndir; ps.lx.buf=src;
     ps.lx.source=str_fromc(chunkname);
     lx_next(&ps.lx);
     Block *b=parse_block(&ps);
     if(ps.lx.t!=TK_EOF) perr(&ps,"'<eof>' expected");
+    for(int i=0;i<ps.nconnpre;i++) if(!namelist_has(ps.decpre,ps.ndecpre,ps.connpre[i])){
+        ps.lx.tline=ps.connpreline[i];
+        perr(&ps,"connect(preset.%s()): there is no 'create preset %s()' in this file",ps.connpre[i]->s,ps.connpre[i]->s);
+    }
+    for(int i=0;i<ps.nconnfn;i++) if(!namelist_has(ps.decfn,ps.ndecfn,ps.connfn[i])){
+        ps.lx.tline=ps.connfnline[i];
+        perr(&ps,"connect(function.%s()): there is no 'create function %s' in this file",ps.connfn[i]->s,ps.connfn[i]->s);
+    }
     FuncBody fb; memset(&fb,0,sizeof fb);
     fb.body=b; fb.isvararg=1; fb.line=0; fb.name=str_fromc("main chunk");
     fb.params=(Str**)anew(sizeof(Str*)*2);
@@ -3717,7 +4693,7 @@ void sched_run(void){
         Value arg=mknum(elapsed>0?elapsed:0);
         if(co_resume(co,&arg,1,res,&nres)){
             Str *s=tostr(V.errval);
-            fprintf(stderr,"luc: error in task: %s\n",s->s);
+            luc_report_error(s->s,"this happened inside a task (task.spawn / task.delay); the rest of the program kept running");
         }
     }
 }
@@ -3735,7 +4711,7 @@ void sched_poll(void){
         Value arg=mknum(elapsed>0?elapsed:0);
         if(co_resume(co,&arg,1,res,&nres)){
             Str *s=tostr(V.errval);
-            fprintf(stderr,"luc: error in task: %s\n",s->s);
+            luc_report_error(s->s,"this happened inside a task (task.spawn / task.delay); the rest of the program kept running");
         }
         now=luc_now();
     }
@@ -4205,7 +5181,7 @@ static int run_chunk(const char *src,int len,const char *name,int argc,char **ar
     V.errjmp=ej.prev;
     fflush(stdout);
     Str *msg=tostr(V.errval);
-    fprintf(stderr,"luc: %s\n",msg->s);
+    luc_report_error(msg->s,NULL);
     return 1;
 }
 
@@ -4224,10 +5200,232 @@ static char *read_file(const char *path,int *outlen){
     return b;
 }
 
+/* ---- error reports (part 2: printing) ------------------------------------------------
+   error[call]: attempt to call a nil value (global 'gret')
+     --> game.luc:12:5
+      |
+   11 |     create name = "bo"
+   12 |     gret(name)
+      |     ^^^^ `gret` is nil here, so it cannot be called
+      |
+      = help: did you mean `greet`?
+      = note: call stack (most recent call first): ...                                    */
+static int dg_use_color(void){
+    const char *nc=getenv("NO_COLOR");
+    if(nc&&*nc) return 0;
+#if defined(_WIN32)
+    {   HANDLE h=GetStdHandle(STD_ERROR_HANDLE); DWORD m=0;
+        if(h==INVALID_HANDLE_VALUE||!GetConsoleMode(h,&m)) return 0;
+        if(!(m&0x0004u)&&!SetConsoleMode(h,m|0x0004u)) return 0;
+        return 1; }
+#else
+    return isatty(2);
+#endif
+}
+static int g_dgc;
+#define DGC(x) (g_dgc?(x):"")
+#define DG_RED  "\x1b[1;31m"
+#define DG_BLUE "\x1b[1;34m"
+#define DG_CYAN "\x1b[1;36m"
+#define DG_BOLD "\x1b[1m"
+#define DG_DIM  "\x1b[90m"
+#define DG_RST  "\x1b[0m"
+
+/* display column (1-based) of byte column bc on a line: tabs to 4, UTF-8 = 1 per letter */
+static int dg_dcol(const char *l,int ll,int bc){
+    int d=0;
+    for(int i=0;i<ll&&i<bc-1;i++){
+        unsigned char c=(unsigned char)l[i];
+        if(c=='\t') d=(d/4+1)*4;
+        else if((c&0xC0)!=0x80) d++;
+    }
+    return d+1;
+}
+static void dg_putline(const char *l,int ll){
+    int d=0;
+    for(int i=0;i<ll;i++){
+        unsigned char c=(unsigned char)l[i];
+        if(c=='\t'){ int n=(d/4+1)*4-d; while(n--){ fputc(' ',stderr); d++; } continue; }
+        if((c&0xC0)!=0x80){ if(d>=220){ fputs("\xe2\x80\xa6",stderr); break; } d++; }
+        fputc(c,stderr);
+    }
+}
+/* where to underline `word` on the line (byte col, 0 = not found) */
+static int dg_findword(const char *l,int ll,const char *w,int callish){
+    int wl=(int)strlen(w), first=0;
+    if(!wl) return 0;
+    for(int i=0;i+wl<=ll;i++){
+        if(memcmp(l+i,w,(size_t)wl)) continue;
+        if(i>0&&(isalnum((unsigned char)l[i-1])||l[i-1]=='_')) continue;
+        if(i+wl<ll&&(isalnum((unsigned char)l[i+wl])||l[i+wl]=='_')) continue;
+        if(!first) first=i+1;
+        if(callish){
+            int j=i+wl; while(j<ll&&l[j]==' ') j++;
+            if(j<ll&&(l[j]=='('||l[j]=='"'||l[j]=='{'||l[j]=='\''||l[j]=='[')) return i+1;
+        } else return i+1;
+    }
+    return first;
+}
+static void dg_gutter(int w){ fprintf(stderr,"%s%*s |%s",DGC(DG_BLUE),w,"",DGC(DG_RST)); }
+static void dg_srcline(int w,int n,const char *l,int ll){
+    fprintf(stderr,"%s%*d |%s ",DGC(DG_BLUE),w,n,DGC(DG_RST));
+    dg_putline(l,ll); fputc('\n',stderr);
+}
+/* the ^^^^ row: dcol/dwidth in display columns */
+static void dg_mark(int w,int dcol,int dw,int primary,const char *label){
+    dg_gutter(w); fputc(' ',stderr);
+    for(int i=1;i<dcol;i++) fputc(' ',stderr);
+    fputs(primary?DGC(DG_RED):DGC(DG_BLUE),stderr);
+    for(int i=0;i<(dw<1?1:dw);i++) fputc(primary?'^':'-',stderr);
+    if(label&&*label) fprintf(stderr," %s",label);
+    fprintf(stderr,"%s\n",DGC(DG_RST));
+}
+/* span -> display col + width on its line (whole trimmed line when col is 0) */
+static void dg_spanpos(const DgSpan *sp,const char *l,int ll,int *dcol,int *dw,const char *find,int fmode){
+    int bc=sp->col, blen=sp->len;
+    if(!bc&&find&&*find){ int f=dg_findword(l,ll,find,fmode); if(f){ bc=f; blen=(int)strlen(find); } }
+    if(!bc){
+        int a=0,b=ll; while(a<ll&&(l[a]==' '||l[a]=='\t')) a++;
+        while(b>a&&(l[b-1]==' '||l[b-1]=='\t')) b--;
+        /* leave a trailing -- comment out of the underline */
+        for(int i=a;i+1<b;i++){ if(l[i]=='"'||l[i]=='\''){ char q=l[i]; i++; while(i<b&&l[i]!=q){ if(l[i]=='\\') i++; i++; } continue; }
+            if(l[i]=='-'&&l[i+1]=='-'){ b=i; while(b>a&&(l[b-1]==' '||l[b-1]=='\t')) b--; break; } }
+        if(b<=a){ *dcol=dg_dcol(l,ll,ll+1); *dw=1; return; }
+        bc=a+1; blen=b-a;
+    }
+    if(bc>ll+1) bc=ll+1;
+    if(blen<1) blen=1;
+    if(bc-1+blen>ll) blen=ll-(bc-1)>0?ll-(bc-1):1;
+    *dcol=dg_dcol(l,ll,bc);
+    *dw=dg_dcol(l,ll,bc+blen)-*dcol; if(*dw<1) *dw=1;
+}
+static const char *dg_shortpath(const char *p){
+    static char cwd[1024];
+    size_t n;
+#if defined(_WIN32)
+    if(!GetCurrentDirectoryA(sizeof cwd,cwd)) return p;
+#else
+    if(!getcwd(cwd,sizeof cwd)) return p;
+#endif
+    n=strlen(cwd);
+    if(n&&!strncmp(p,cwd,n)&&(p[n]=='/'||p[n]=='\\')) return p+n+1;
+    return p;
+}
+
+void luc_report_error(const char *msg,const char *context){
+    DgSpan main; char head[700], kind[24]="error";
+    int have=g_dg.on&&!strcmp(g_dg.msg,msg);
+    const char *src=NULL; int slen=0; char *filebuf=NULL;
+    g_dgc=dg_use_color();
+    fflush(stdout);
+    memset(&main,0,sizeof main);
+    if(have){
+        main=g_dg.main;
+        snprintf(head,sizeof head,"%s",g_dg.head[0]?g_dg.head:msg);
+        snprintf(kind,sizeof kind,"%s",g_dg.kind);
+    } else {
+        /* plain "file:line: text": find ":<digits>: " */
+        const char *p=msg, *cut=NULL; int line=0;
+        for(;(p=strchr(p,':'))!=NULL;p++){
+            const char *q=p+1; int n=0;
+            while(isdigit((unsigned char)*q)){ n=n*10+(*q-'0'); q++; }
+            if(q>p+1&&q[0]==':'&&q[1]==' '){ cut=q+2; line=n; break; }
+        }
+        if(cut){ dg_set(&main,"",line,0,0,""); snprintf(main.src,sizeof main.src,"%.*s",(int)(p-msg),msg);
+                 snprintf(head,sizeof head,"%s",cut); }
+        else snprintf(head,sizeof head,"%s",msg);
+    }
+    /* header: first line only, the rest of a long message is shown as notes below */
+    char *rest=strchr(head,'\n');
+    if(rest){ *rest++=0; }
+    if(!strcmp(kind,"error")||!strcmp(kind,"raised"))
+        fprintf(stderr,"%serror%s%s: %s%s\n",DGC(DG_RED),DGC(DG_RST),DGC(DG_BOLD),head,DGC(DG_RST));
+    else
+        fprintf(stderr,"%serror[%s]%s%s: %s%s\n",DGC(DG_RED),kind,DGC(DG_RST),DGC(DG_BOLD),head,DGC(DG_RST));
+    if(main.line>0&&main.src[0]){
+        int ll=0, w, dcol=0, dw=0, l2=0;
+        const char *l=NULL;
+        src=dg_source(main.src,&slen);
+        if(!src){ int n=0; filebuf=read_file(main.src,&n); if(filebuf){ src=filebuf; slen=n; } }
+        if(src) l=dg_line(src,slen,main.line,&ll);
+        if(l) dg_spanpos(&main,l,ll,&dcol,&dw,have?g_dg.find:NULL,have?g_dg.findmode:0);
+        { int mx=main.line; if(have&&g_dg.has2&&g_dg.second.line>mx) mx=g_dg.second.line;
+          w=1; while(mx>=10){ w++; mx/=10; } if(w<2) w=2; }
+        fprintf(stderr,"%s%*s--> %s",DGC(DG_BLUE),w-1,"",DGC(DG_RST));
+        fprintf(stderr,"%s:%d",dg_shortpath(main.src),main.line);
+        if(l) fprintf(stderr,":%d",dcol);
+        fputc('\n',stderr);
+        if(l){
+            dg_gutter(w); fputc('\n',stderr);
+            l2=have&&g_dg.has2&&!strcmp(g_dg.second.src,main.src)&&g_dg.second.line>0&&g_dg.second.line!=main.line;
+            if(l2&&g_dg.second.line<main.line){
+                int ll2=0, d2=0, w2=0; const char *s2=dg_line(src,slen,g_dg.second.line,&ll2);
+                if(s2){
+                    dg_srcline(w,g_dg.second.line,s2,ll2);
+                    dg_spanpos(&g_dg.second,s2,ll2,&d2,&w2,NULL,0);
+                    dg_mark(w,d2,w2,0,g_dg.second.label);
+                    if(main.line-g_dg.second.line>4) fprintf(stderr,"%s...%s\n",DGC(DG_BLUE),DGC(DG_RST));
+                    else for(int k=g_dg.second.line+1;k<main.line;k++){ int lk=0; const char *s3=dg_line(src,slen,k,&lk); if(s3) dg_srcline(w,k,s3,lk); }
+                }
+            } else if(main.line>1){
+                /* one line of context above, when it has code */
+                int lp=0; const char *pl=dg_line(src,slen,main.line-1,&lp); int blank=1;
+                for(int k=0;pl&&k<lp;k++) if(pl[k]!=' '&&pl[k]!='\t'){ blank=0; break; }
+                if(pl&&!blank) dg_srcline(w,main.line-1,pl,lp);
+            }
+            dg_srcline(w,main.line,l,ll);
+            dg_mark(w,dcol,dw,1,main.label);
+            if(l2&&g_dg.second.line>main.line){
+                int ll2=0, d2=0, w2=0; const char *s2=dg_line(src,slen,g_dg.second.line,&ll2);
+                if(s2){ if(g_dg.second.line-main.line>1) fprintf(stderr,"%s...%s\n",DGC(DG_BLUE),DGC(DG_RST));
+                        dg_srcline(w,g_dg.second.line,s2,ll2); dg_spanpos(&g_dg.second,s2,ll2,&d2,&w2,NULL,0);
+                        dg_mark(w,d2,w2,0,g_dg.second.label); }
+            }
+            dg_gutter(w); fputc('\n',stderr);
+        }
+        while(rest&&*rest){
+            char *nl=strchr(rest,'\n'); if(nl) *nl=0;
+            while(*rest==' ') rest++;
+            if(*rest) fprintf(stderr,"%*s %s=%s %snote:%s %s\n",w,"",DGC(DG_BLUE),DGC(DG_RST),DGC(DG_BOLD),DGC(DG_RST),rest);
+            rest=nl?nl+1:NULL;
+        }
+        if(have){
+            for(int i=0;i<g_dg.nhelp;i++)
+                fprintf(stderr,"%*s %s=%s %shelp:%s %s\n",w,"",DGC(DG_BLUE),DGC(DG_RST),DGC(DG_CYAN),DGC(DG_RST),g_dg.help[i]);
+            for(int i=0;i<g_dg.nnote;i++)
+                fprintf(stderr,"%*s %s=%s %snote:%s %s\n",w,"",DGC(DG_BLUE),DGC(DG_RST),DGC(DG_BOLD),DGC(DG_RST),g_dg.note[i]);
+            if(g_dg.nfr>1||(g_dg.nfr==1&&(g_dg.fr[0].line!=main.line||strcmp(g_dg.fr[0].src,main.src)))){
+                fprintf(stderr,"%*s %s=%s %snote:%s call stack, most recent call first:\n",w,"",DGC(DG_BLUE),DGC(DG_RST),DGC(DG_BOLD),DGC(DG_RST));
+                for(int i=0;i<g_dg.nfr;i++){
+                    char loc[400]; snprintf(loc,sizeof loc,"%s:%d",dg_shortpath(g_dg.fr[i].src),g_dg.fr[i].line);
+                    fprintf(stderr,"%*s     %s%2d%s  %-28s %s%s%s",w,"",DGC(DG_DIM),i+1,DGC(DG_RST),loc,
+                            DGC(DG_DIM),g_dg.fr[i].fn,DGC(DG_RST));
+                    if(g_dg.fr[i].rep) fprintf(stderr,"  %s(x%d more, same line)%s",DGC(DG_RED),g_dg.fr[i].rep,DGC(DG_RST));
+                    fputc('\n',stderr);
+                }
+                if(g_dg.frmore) fprintf(stderr,"%*s     %s... %d more%s\n",w,"",DGC(DG_DIM),g_dg.frmore,DGC(DG_RST));
+            }
+        }
+        if(context&&*context) fprintf(stderr,"%*s %s=%s %snote:%s %s\n",w,"",DGC(DG_BLUE),DGC(DG_RST),DGC(DG_BOLD),DGC(DG_RST),context);
+    } else {
+        while(rest&&*rest){ char *nl=strchr(rest,'\n'); if(nl) *nl=0; if(*rest) fprintf(stderr,"  %s=%s %snote:%s %s\n",DGC(DG_BLUE),DGC(DG_RST),DGC(DG_BOLD),DGC(DG_RST),rest); rest=nl?nl+1:NULL; }
+        if(have) for(int i=0;i<g_dg.nhelp;i++) fprintf(stderr,"  %s=%s %shelp:%s %s\n",DGC(DG_BLUE),DGC(DG_RST),DGC(DG_CYAN),DGC(DG_RST),g_dg.help[i]);
+        if(context&&*context) fprintf(stderr,"  %s=%s %snote:%s %s\n",DGC(DG_BLUE),DGC(DG_RST),DGC(DG_BOLD),DGC(DG_RST),context);
+    }
+    free(filebuf);
+    fflush(stderr);
+}
+
 /* Package installer */
 
-/* Packages fetch raw from repo main; LUC_INSTALL_URL overrides */
-#define LUC_REPO_URL "https://raw.githubusercontent.com/hsusulist/luc/main"
+/* Packages come from the repo at the release tag of this luc, so libraries always match
+   the installed version: LUC 0.2.0-beta-2 -> tag v0.2.0.2, 0.2.0 -> v0.2.0.0, 0.2.5 ->
+   v0.2.5.0, 1.0.0 -> v1.0.0.0. A file that tag does not have comes from main instead.
+   LUC_INSTALL_URL overrides all of it. */
+#ifndef LUC_REPO_RAW
+#define LUC_REPO_RAW "https://raw.githubusercontent.com/hsusulist/luc/"
+#endif
+#define LUC_REPO_URL LUC_REPO_RAW "main"
 
 typedef struct { const char *name; const char *desc; } PkgInfo;
 static const PkgInfo PKGS[]={
@@ -4236,9 +5434,35 @@ static const PkgInfo PKGS[]={
     {"discord","Discord bot library - import discord (needs a bot token)"},
 };
 
+/* "LUC 0.2.0-beta-2" -> "v0.2.0.2": major.minor.patch, then the number after the '-' (beta) */
+static void pkg_version_tag(char *out,size_t cap){
+    const char *v=LUC_VERSION;
+    long part[4]={0,0,0,0};
+    int k=0;
+    if(!strncmp(v,"LUC ",4)) v+=4;
+    while(k<3){
+        if(!isdigit((unsigned char)*v)) break;
+        part[k++]=strtol(v,(char**)&v,10);
+        if(*v=='.') v++; else break;
+    }
+    if(*v=='-'){                                   /* -beta-2, -beta2, -beta.2, -rc-1 */
+        const char *d=v;
+        while(*d&&!isdigit((unsigned char)*d)) d++;
+        if(*d) part[3]=strtol(d,NULL,10);
+    }
+    snprintf(out,cap,"v%ld.%ld.%ld.%ld",part[0],part[1],part[2],part[3]);
+}
+static int g_pkg_main;                            /* 1 = the tag had nothing, use main */
 static const char *pkg_base_url(void){
+    static char tagurl[160];
     const char *e=getenv("LUC_INSTALL_URL");
-    return (e && *e)? e : LUC_REPO_URL;
+    if(e && *e) return e;
+    if(g_pkg_main) return LUC_REPO_URL;
+    if(!tagurl[0]){
+        char tag[48]; pkg_version_tag(tag,sizeof tag);
+        snprintf(tagurl,sizeof tagurl,"%s%s",LUC_REPO_RAW,tag);
+    }
+    return tagurl;
 }
 
 static void pkg_join_url(char *out,size_t cap,const char *rel){
@@ -4296,18 +5520,34 @@ static int g_pkg_neterr, g_pkg_status;
 static const char *g_pkg_label;
 static int luc_stdout_console(void);
 
+/* Download bar, LCode style: one buffered write per update (no flicker),
+   accent-colored cells, redrawn at most ~12 times a second. */
 static void pkg_progress(long got,long total,int done){
-    char hs[32];
+    static long last_ms=-1000;
+    char hs[32], gs[32], line[512];
+    int n=0;
     if(!g_pkg_label || !luc_stdout_console()) return;
+    long now=(long)(luc_now()*1000.0);   /* wall clock: CPU time stands still while waiting on the network */
+    if(!done && got>0 && total>0 && got<total && now-last_ms<80 && now>=last_ms) return;
+    last_ms=now;
+    pkg_fmt_size(got,gs,sizeof gs);
     pkg_fmt_size(total>0? total : got,hs,sizeof hs);
+    n+=snprintf(line+n,sizeof line-(size_t)n,"\x1b[?2026h\r  \x1b[97m%-9s\x1b[0m ",g_pkg_label);
     if(total>0){
-        int pct=(int)((double)got*100.0/(double)total), fill=pct/5;
+        int pct=(int)((double)got*100.0/(double)total), cells=24, fill;
         if(pct>100) pct=100;
-        if(fill>20) fill=20;
-        printf("\r  %-9s [%.*s%.*s] %3d%%  %-10s",g_pkg_label,
-               fill,"####################",20-fill,"....................",pct,hs);
-    } else printf("\r  %-9s %-10s",g_pkg_label,hs);
-    if(done) printf("\r%-60s\r","");
+        fill=pct*cells/100;
+        n+=snprintf(line+n,sizeof line-(size_t)n,"\x1b[38;2;0;120;215m");
+        for(int i=0;i<fill && n<(int)sizeof line-8;i++) n+=snprintf(line+n,sizeof line-(size_t)n,"\xe2\x96\x88");
+        n+=snprintf(line+n,sizeof line-(size_t)n,"\x1b[38;2;70;70;70m");
+        for(int i=fill;i<cells && n<(int)sizeof line-8;i++) n+=snprintf(line+n,sizeof line-(size_t)n,"\xe2\x96\x91");
+        n+=snprintf(line+n,sizeof line-(size_t)n,"\x1b[0m %3d%%  \x1b[90m%s / %s\x1b[0m",pct,gs,hs);
+    } else {
+        n+=snprintf(line+n,sizeof line-(size_t)n,"\x1b[90m%s\x1b[0m",gs);
+    }
+    if(n>(int)sizeof line-16) n=(int)sizeof line-16;
+    n+=snprintf(line+n,sizeof line-(size_t)n,"\x1b[K%s\x1b[?2026l", done? "\r\x1b[K" : "");
+    fwrite(line,1,(size_t)n,stdout);
     fflush(stdout);
 }
 
@@ -4455,6 +5695,15 @@ static int pkg_fetch(const char *rel,const char *tmp,const char *label,long *siz
     pkg_join_url(url,sizeof url,rel);
     g_pkg_label=label;
     ok=pkg_http_get(url,tmp,&sz);
+    if(!ok && g_pkg_status==404 && !g_pkg_main && !(getenv("LUC_INSTALL_URL")&&*getenv("LUC_INSTALL_URL"))){
+        /* no release tag for this version yet (or the file is newer than it): take main */
+        char tag[48]; pkg_version_tag(tag,sizeof tag);
+        fprintf(stderr,"\r\x1b[K  \x1b[93m!\x1b[0m GitHub has no %s at tag %s - using the newest (main) instead\n",rel,tag);
+        g_pkg_main=1;
+        pkg_join_url(url,sizeof url,rel);
+        ok=pkg_http_get(url,tmp,&sz);
+        g_pkg_main=0;
+    }
     g_pkg_label=NULL;
     if(size) *size=sz;
     return ok;
@@ -4690,7 +5939,72 @@ static int pkg_menu_key(void){
 #endif
 }
 
-/* "luc install -p" with no name: pick a package, Enter installs it right away */
+/* "luc install -p" with no name: pick a package, Enter installs it right away.
+   Drawn like LCode: the whole panel is built in memory and written once per
+   key press (synchronized update, rows overwritten in place, never cleared). */
+typedef struct { char *b; size_t n, cap; } PkgBuf;
+static void pkgb_put(PkgBuf *f,const char *fmt,...){
+    va_list ap; char tmp[1024]; int k;
+    va_start(ap,fmt); k=vsnprintf(tmp,sizeof tmp,fmt,ap); va_end(ap);
+    if(k<0) return;
+    if((size_t)k>=sizeof tmp) k=(int)sizeof tmp-1;
+    if(f->n+(size_t)k+1>f->cap){
+        size_t nc=f->cap? f->cap*2 : 4096;
+        while(nc<f->n+(size_t)k+1) nc*=2;
+        char *nb=(char*)realloc(f->b,nc); if(!nb) return;
+        f->b=nb; f->cap=nc;
+    }
+    memcpy(f->b+f->n,tmp,(size_t)k); f->n+=(size_t)k; f->b[f->n]=0;
+}
+static int pkg_term_width(void){
+#if defined(_WIN32)
+    CONSOLE_SCREEN_BUFFER_INFO bi;
+    if(GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE),&bi))
+        return bi.srWindow.Right-bi.srWindow.Left+1;
+#else
+    struct winsize ws;
+    if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&ws)==0 && ws.ws_col>0) return ws.ws_col;
+#endif
+    return 80;
+}
+/* rows: title, blank, one per package, blank, hints */
+static int pkg_menu_draw(int sel,int first){
+    int n=(int)(sizeof PKGS/sizeof PKGS[0]), rows=n+4, W=pkg_term_width(), i;
+    int namew=9, statw=11, descw;
+    PkgBuf f={0};
+    if(W>100) W=100;
+    if(W<40) W=40;
+    descw=W-4-namew-statw-2;
+    if(descw<10) descw=10;
+    pkgb_put(&f,"\x1b[?25l\x1b[?2026h");
+    if(!first) pkgb_put(&f,"\x1b[%dA",rows);
+    pkgb_put(&f,"\r\x1b[48;2;0;120;215m\x1b[97m\x1b[1m LUC \x1b[0m \x1b[97mpackages\x1b[0m"
+                "  \x1b[90mfrom %s\x1b[0m\x1b[K\n",pkg_base_url());
+    pkgb_put(&f,"\x1b[K\n");
+    for(i=0;i<n;i++){
+        int on=pkg_is_installed(PKGS[i].name);
+        const char *d=PKGS[i].desc;
+        int dl=(int)strlen(d);
+        char desc[256];
+        if(dl>descw){ snprintf(desc,sizeof desc,"%.*s\xe2\x80\xa6",descw-1,d); }
+        else snprintf(desc,sizeof desc,"%-*s",descw,d);
+        if(i==sel)
+            pkgb_put(&f,"\r \x1b[48;2;0;120;215m\x1b[97m \xe2\x96\xb8 %-*s %s %-*s\x1b[0m\x1b[K\n",
+                     namew,PKGS[i].name,desc,statw,on?"installed":"");
+        else
+            pkgb_put(&f,"\r    \x1b[97m%-*s\x1b[0m \x1b[90m%s\x1b[0m \x1b[92m%-*s\x1b[0m\x1b[K\n",
+                     namew,PKGS[i].name,desc,statw,on?"installed":"");
+    }
+    pkgb_put(&f,"\x1b[K\n");
+    pkgb_put(&f,"\r  \x1b[48;2;36;36;36m\x1b[38;2;120;200;255m \xe2\x86\x91\xe2\x86\x93 \x1b[0m\x1b[90m move   "
+                "\x1b[48;2;36;36;36m\x1b[38;2;120;200;255m Enter \x1b[0m\x1b[90m install   "
+                "\x1b[48;2;36;36;36m\x1b[38;2;120;200;255m 1-%d \x1b[0m\x1b[90m pick   "
+                "\x1b[48;2;36;36;36m\x1b[38;2;120;200;255m Esc \x1b[0m\x1b[90m cancel\x1b[0m\x1b[K\n",n);
+    pkgb_put(&f,"\x1b[?2026l");
+    if(f.b){ fwrite(f.b,1,f.n,stdout); free(f.b); }
+    fflush(stdout);
+    return rows;
+}
 static int pkg_menu(void){
     int n=(int)(sizeof PKGS/sizeof PKGS[0]), sel=0, key, i, rc;
     if(!luc_stdin_console() || !luc_stdout_console()){
@@ -4707,29 +6021,25 @@ static int pkg_menu(void){
     raw.c_lflag&=~(ICANON|ECHO); raw.c_cc[VMIN]=1; raw.c_cc[VTIME]=0;
     tcsetattr(STDIN_FILENO,TCSANOW,&raw);
 #endif
-    printf("LUC packages  -  Up/Down + Enter installs, Esc cancels\n\x1b[?25l");
+    int rows=pkg_menu_draw(sel,1);
     for(;;){
-        for(i=0;i<n;i++){
-            int on=pkg_is_installed(PKGS[i].name);
-            const char *d=PKGS[i].desc, *cut=strstr(d," (");
-            int dl=cut? (int)(cut-d) : (int)strlen(d);
-            if(dl>40) dl=40;                           /* one row per package, or the redraw breaks */
-            printf("\r\x1b[K%s %d. %-8s %-40.*s %s\x1b[0m\n",
-                   i==sel?"\x1b[7m>":" ",i+1,PKGS[i].name,dl,d,on?"installed":"");
-        }
-        fflush(stdout);
         key=pkg_menu_key();
-        if(key=='u') sel=(sel+n-1)%n;
-        else if(key=='d') sel=(sel+1)%n;
+        if(key=='u'||key=='k') sel=(sel+n-1)%n;
+        else if(key=='d'||key=='j') sel=(sel+1)%n;
         else if(key>='1' && key<'1'+n){ sel=key-'1'; key='\n'; }
         if(key=='\n'||key==27||key=='q') break;
-        printf("\x1b[%dA",n);                          /* redraw the list in place */
+        rows=pkg_menu_draw(sel,0);
     }
+    /* leave the finished menu on screen, cursor back on */
+    pkg_menu_draw(sel,0);
+    (void)rows;
     printf("\x1b[?25h");
+    fflush(stdout);
 #if !defined(_WIN32)
     tcsetattr(STDIN_FILENO,TCSANOW,&old);
 #endif
-    if(key!='\n'){ printf("cancelled\n"); return 0; }
+    if(key!='\n'){ printf("  \x1b[93mcancelled\x1b[0m\n"); return 0; }
+    printf("\n");
     rc=pkg_install_one(PKGS[sel].name,pkg_is_installed(PKGS[sel].name)); /* installed: download again */
     return rc;
 }
@@ -4876,11 +6186,11 @@ static void print_banner_tail(void){
 /* ASCII banner synced with ascii2.txt; plain ASCII for all fonts */
 static void print_ascii_banner(void){
     printf(
-"██╗     ██╗   ██╗ ██████╗  Version: 0.2.0-beta-1\n"
+"██╗     ██╗   ██╗ ██████╗  Version: 0.2.0-beta-2\n"
 "██║     ██║   ██║██╔════╝  License: Apache\n"
 "██║     ██║   ██║██║       Repo: https://github.com/hsusulist/luc\n"
 "██║     ██║   ██║██║       Welcome to luc.\n"
-"██████╗╚██████╔╝╚██████╗   Type \"help\", \"credits\" or \"license\" for more information.\n"
+"██████╗╚██████╔╝╚██████╗   Type code to run it, or \"help\", \"credits\", \"license\".\n"
 "╚══════╝ ╚═════╝  ╚═════╝  \n");
 }
 
@@ -4891,7 +6201,7 @@ static void print_banner(void){
     printf(
 "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀\n"
 "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀\n"
-"⠀⠀⠀⠀⠀⠀⣠⣶⣶⣿⣿⣿⣷⣶⣤⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀Luc 0.2.0-beta-1\n"
+"⠀⠀⠀⠀⠀⠀⣠⣶⣶⣿⣿⣿⣷⣶⣤⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀Luc 0.2.0-beta-2\n"
 "⠀⠀⠀⠀⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦\n"
 "⠀⠀⠀⢠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧\n"
 "⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇\n"
@@ -4917,6 +6227,7 @@ static void print_help(void){
     "  luc                         start the interactive shell when connected to a terminal\n"
     "  -v, --version               print version and exit\n"
     "  -h, --help                  print this help (interactive help desk in a terminal)\n"
+    "  luc help [topic]            explain a topic: luc help list, luc help \"join strings\"\n"
     "  --libs                      list core, installed system, and user libraries\n\n"
     "install and editor\n"
     "  luc install                 open the installer/maintenance UI\n"
@@ -4939,7 +6250,7 @@ static void print_help(void){
     "types\n"
     "  [1, 2, 3]           list  (0-based)\n"
     "  {key: value}        dict\n"
-    "  \"text\" + num        string join\n"
+    "  \"text\" +# num       string join ('..' is Lua and gives an error)\n"
     "  true  false  nil\n\n"
     "conditions and loops\n"
     "  if a = 1 and b = 2 then ... elseif a = 1 or b = 2 then ... end\n"
@@ -5274,203 +6585,692 @@ static void help_key(const char *in,char *out,size_t cap){
     out[n]=0;
 }
 
-typedef struct { const char *name, *info; } HelpTopic;
+typedef struct {
+    const char *name;     /* what the user types */
+    const char *alias;    /* other words that lead here (Lua words, synonyms), space separated */
+    const char *cat;      /* group on the overview page */
+    const char *sum;      /* one line */
+    const char *body;     /* explanation */
+    const char *ex;       /* runnable example (type `try`), or NULL */
+    const char *see;      /* related topics, space separated */
+} HelpTopic;
+
+static const char *const HELP_CATS[]={"Start","Basics","Control","Functions","Errors","Libraries","Tools",NULL};
+
 static const HelpTopic HELP_TOPICS[] = {
-{"commands",
- "LUC command-line commands:\n"
- "  luc <file.luc> [args...]   Run a script and pass arguments to it.\n"
- "  luc -e \"<code>\"             Run a code snippet.\n"
- "  luc --version               Show the LUC version.\n"
- "  luc --help                  Show command-line help.\n"
- "  luc --libs                  List core, installed system, and user libraries.\n"
- "  luc install -p [name]       Download a package: window, ai, discord (menu if no name).\n"
- "  luc remove <name>           Remove an installed system or user library.\n"
- "  luc install -c window,ai -d FOLDER -y   Unattended install.\n"
- "  luc install                 Open the installer/maintenance UI.\n"
- "  luc uninstall [-y|-n]       Uninstall LUC; -y confirms, -n cancels.\n"
- "  lcode [path]                Open the LCode editor.\n"
- "  lcode uninstall [-y|-n]     Remove the LCode launcher; plugins are kept.\n"
- "Inside the interactive prompt, use help to open this help desk, credit to\n"
- "show the author, license to show the license, and exit or quit to leave.\n"
- "Type `command` (singular) for help writing LUC procedures."},
-{"print",
- "print(\"hi\", x) shows values separated by tabs.\n"
- "io.write(\"hi\") writes with no newline."},
-{"create",
- "create x = 10 makes a local. Plain x = 10 makes a global\n"
- "(forbidden under !strict)."},
-{"function",
- "create function add(a, b)\n    return a + b\nend\n"
- "Call it: add(2, 3). return sends a value back."},
-{"command",
- "command greet(name)\n    print(\"hi \" + name)\nend\n"
- "A procedure: it runs, it never returns. Call it: greet(\"bo\"),\n"
- "run greet(\"bo\"), bare greet \"bo\", or block greet: ... end.\n"
- "Needs `import libs` first."},
-{"run",
- "run greet(\"bo\") runs the command greet.\n"
- "Same as greet(\"bo\") - just more explicit."},
-{"import",
- "import nums / ai / window / net / discord loads system libs.\n"
- "math is built in; import nums enables random and binds nums.math/nums.random.\n"
- "import nums.random binds random; import nums.random/randomint binds randomint directly.\n"
- "import window(\"w\") binds a short name.\n"
- "import add from mymath loads from a user lib (needs `import libs`)."},
-{"nums",
- "import nums enables list, random, matrix, sets and finance; nums also exposes math, search, string and time.\n"
- "These groups bind as globals (for example finance.payment) and as nums.finance.payment.\n"
- "List helpers are added to list after import nums; search, string and time are global groups.\n"
- "Array-named helpers use List names: rangeList, zeroList, readList, listString."},
-{"random",
- "After import nums: random.Random(), RandomInt(lo,hi), Uniform(lo,hi),\n"
- "Choice(list), Shuffle(list), Permutation(list), Seed(n), Normal(mean,sd),\n"
- "Binomial(n,p), Poisson(mean), Exponential(rate), Gaussian(), RandomBytes(n).\n"
- "Names accept CamelCase, lower-camel, or all-lowercase forms."},
-{"list",
- "After import nums: list.make(...), rangeList(start,end,step) (inclusive), zeroList(n),\n"
- "spread(start,end,count), reshape(values, dimensions), flatten(matrix), transpose(matrix).\n"
- "List indices are 0-based; reshape and matrix helpers use nested lists.\n"
- "readList/writeList use a tagged text encoding; writeCompressed uses RLE.\n"
- "readText/writeText and readBinary/writeBinary handle raw string data."},
-{"search",
- "search.order(list), orderIndex(list), maxIndex(list), minIndex(list),\n"
- "insertIndex(sorted, value), distinct(list), findNonzero(list), filter(list, predicate)."},
-{"matrix",
- "After import nums: matrix.dot(a,b), matMul(a,b), det(a), inverse(a), transpose(a),\n"
- "solve(a,b), eigen(a), qr(a), svd(a), cholesky(a), matrixPower(a,n), norm(a), rank(a).\n"
- "Matrices are rectangular nested numeric lists. eigen requires a real symmetric matrix.\n"
- "eigen returns eigenvalues and eigenvectors; qr returns Q,R; svd returns U,S,Vt.\n"
- "eigen is limited to 32x32; SVD supports up to 32 columns."},
-{"sets",
- "After import nums: union(a,b), intersect(a,b), difference(a,b), symmetricDiff(a,b),\n"
- "isSubset(a,b), isSuperset(a,b), isDisjoint(a,b), setEqual(a,b).\n"
- "unique(list) aliases search.distinct. Sets are lists; results keep first-seen order."},
-{"finance",
- "After import nums; Excel cash-flow signs. presentValue(rate,n,pmt,fv=0,type=0),\n"
- "futureValue(rate,n,pmt,pv=0,type=0), payment(rate,n,pv,fv=0,type=0).\n"
- "netPresentValue(rate,flows) discounts flow 1 at the end of period 1; internalRate uses flow 0 at time 0.\n"
- "interestRate(n,pmt,pv,fv=0,type=0,guess=0.1), periodCount(rate,pmt,pv,fv=0,type=0).\n"
- "principal/interest(rate,period,n,pv,fv=0,type=0), compound(p,rate,n,frequency=1) returns future value,\n"
- "discount(fv,rate,n). `type` is 0=end or 1=beginning."},
-{"libs",
- "import libs unlocks user libraries: make / get / pack / command.\n"
- "libs.info(\"lib\") lists parts. See demos/libs_libaries/."},
-{"make",
- "make add (after `import libs`, first code line) declares this file a part.\n"
- "Every top-level create is auto-exported."},
-{"get",
- "get add, sub loads parts by make-name into locals.\n"
- "Searches next to your script, cwd, luc_modules/, LUC_PATH."},
-{"pack",
- "get add, sub then pack mymath writes mymath.luic next to your file.\n"
- "Share that one file; others load it with import-from."},
-{"repeat",
- "repeat 20 do ... end runs 20 times; its index i starts at 0.\n"
- "repeat 1, 20 do ... end uses step 1 and exclusive end 20.\n"
- "repeat 1, 10, 20 do ... end starts at 10 and stops before 20.\n"
- "Name the index with repeat 1(\"i\"), 20 do ... end.\n"
- "repeat item, i in list do ... end iterates."},
-{"if",
- "if a = 1 and b = 2 then ... elseif a = 1 or b = 2 then ... else ... end.\n"
- "if a = 1 or b = 2 then ... end.\n"
- "Conditions accept == or a single = for equality. and binds tighter than or.\n"
- "You can use any number of elseif clauses."},
-{"while",
- "while a = 1 and b = 2 do ... end loops while both conditions are true.\n"
- "while a = 1 or b = 2 do ... end loops while either condition is true."},
-{"and",
- "and combines conditions and short-circuits: if a = 1 and b = 2 then ... end.\n"
- "and binds tighter than or."},
-{"or",
- "or combines conditions and short-circuits: while a = 1 or b = 2 do ... end."},
-{"task",
- "task.spawn(function() ... end) runs code in the background.\n"
- "task.wait(seconds) pauses the current task."},
-{"string",
- "string.split(\"a,b\", \",\"), string.trim(s), string.upper(s).\n"
- "Also: capitalize, repeatText, replaceText, splitText, encodeText (hex), decodeText."},
-{"time",
- "time.dateTime(timestamp) returns UTC date fields; time.dateString(timestamp, format).\n"
- "time.timeSpan(start, end) returns seconds; workDaysBetween and workDayOffset use Unix timestamps."},
-{"math",
- "math.floor/ceil/round/sqrt/sin/cos/random, math.pi.\n"
- "math.karatsuba(\"huge\", \"huge\") multiplies exactly (Karatsuba, NTT for huge numbers).\n"
- "math.bigpow(a, n) and math.factorial(n) return exact big integers as strings.\n"
- "math.length(123456789) is 9; math.length(\"hello\") is 5.\n"
- "math.letter(2, \"hello\") returns \"e\"; letter positions start at 1.\n"
- "Also: cbrt, exp2, log2, trunc, sign, hypot, gcd, lcm, ceiling, abs, trig/inverse trig,\n"
- "atan2, sinh/cosh/tanh, asinh/acosh/atanh, toRadians/toDegrees, log, clog (base 10),\n"
- "max/min accept variadic numbers or one list. Stats: sum/prod, mean/median/mode,\n"
- "variance/stdDev (population), percentile(p: 0..100), quantile(q: 0..1),\n"
- "covariance/correlation(x,y), averageWeighted(values,weights), histogram(list,bins).\n"
- "Histogram returns counts and bin edges; list statistics expect flat numeric lists."},
-{"len",
- "len(x) counts lists, dicts and strings: len([1,2]), len(\"hi\")."},
-{"edit",
- "edit hello.luc opens LCode, the tiny built-in editor (.luc, .lua, .py).\n"
- "Type, arrows move, Enter splits, Ctrl+C copies the line, Ctrl+V pastes,\n"
- "Ctrl+S saves, bottom shell runs commands, Esc quits."},
-{"lcode",
- "lcode [path] opens LCode on ONE project folder (like VSCode).\n"
- "No path opens the current folder, except home/drive roots (refused).\n"
- "Tree: Enter expands, Left/Right collapse, click opens, wheel scrolls.\n"
- "Files: N new, D folder, F2 rename, ^C/^V copy/paste, right-click menu.\n"
- "Code gets colors. ^E switches panes, ^B hides the tree, ^F finds text.\n"
- "Drag the divider or panel title to resize. ^Shift+E moves the tree left/right.\n"
- "Bottom shell runs commands (Enter runs, Ctrl+Up/Down history, ^` shows/focuses/hides).\n"
- ":plugin lists plugins, :setting opens settings, :theme [dark|light] colors.\n"
-        ":find <text> highlights every match in the open file (:find alone opens the Ctrl+F bar), :pfind searches all files, :run runs it.\n"
- ":help in the shell lists commands. Words complete with Tab as you type.\n"
- "^Z/^Y undo/redo, ^C copies selection first, else the line.\n"
- "F5 saves and runs the current file, F6 jumps to the next error, F8 toggles icons.\n"
- "Change shortcuts in :setting > Keybinds (Enter, press a combo, Enter).\n"
- "Nerd icons need the FiraCode Nerd Font Mono terminal font (bundled with the installer)."},
-{"lccode",
- "alias of lcode (legacy name)."},
-{"require",
- "create m = require(\"name\") loads a third-party file module.\n"
- "System libs use import instead."},
-{"!strict",
- "!strict on the first line: 'create' required, dict keys quoted,\n"
- "bare function/command forbidden, True/False/None rejected."},
-{"!karatsuba",
- "!karatsuba on the first line: every integer-string * here is exact."},
-{"ai",
- "import ai: lanternl mini-PyTorch. ai.Train for numbers, ai.LMTrain for text.\n"
- "Needs: luc install -p ai. See demos/ai_libaries/."},
-{"net",
- "import net(\"n\"): TCP + HTTP. n.get(url), n.post(url, body), n.request(method, url, body), n.serve(port).\n"
- "See demos/net_libaries/."},
-{"window",
- "import window(\"w\"): SDL2 graphics and sound.\n"
- "Draw: clear/pixel/line/rect/circle/arc/ellipse/triangle/polygon/text/image/sprite.\n"
- "Input: key/mouse + pressed/released, wheel, text_input, cursor, mouse_grab/set.\n"
- "Touch: touches/touch_pressed/released. Gamepad: pad_count/button/axis/name.\n"
- "System: clipboard, message, open_url, os_name. Window: fullscreen, minimize,\n"
- "maximize/restore, move_window, display_size. Sound: play/stop/pause_sound.\n"
- "Needs: luc install -p window. See demos/window_libaries/."},
-{"discord",
- "import discord: chat bots with prefix/slash commands and buttons.\n"
- "Needs a token + luc install -p discord. See demos/discord_libaries/."},
-{NULL,NULL}
+/* ------------------------------------------------------------------ Start */
+{"start","begin first hello tutorial learn intro basics","Start",
+ "Your first LUC program, step by step.",
+ "1. Make a file hello.luc with:   print(\"Hello, world!\")\n"
+ "2. Run it:                         luc hello.luc\n"
+ "3. Or type code right here in the luc prompt - it runs at once.\n"
+ "Next topics to read: create, strings, list, if, repeat, function.",
+ "create name = \"world\"\nprint(\"Hello, \" +# name +# \"!\")",
+ "shell create strings run"},
+{"shell","prompt repl interactive console","Start",
+ "This prompt runs LUC code you type.",
+ "Type a line of code and press Enter: it runs at once. An expression shows its value\n"
+ "(1 + 2 shows 3). Blocks (if/while/repeat/function) continue on the next lines until\n"
+ "their 'end'. Variables you create stay until you leave.\n"
+ "Prompt commands: help [topic], lcode [path], clear, credit, license, exit.",
+ NULL,
+ "start help commands"},
+{"run","script file execute args","Start",
+ "Run a .luc file (with arguments).",
+ "luc game.luc            runs game.luc\n"
+ "luc game.luc a b        the script receives \"a\", \"b\" as ...\n"
+ "luc -e \"print(1+2)\"     runs code from the command line\n"
+ "Inside the script: create args = [...]  gives the arguments as a list.",
+ "create function show(...)\n    print(\"got\", select(\"#\", ...), \"values\")\nend\nshow(\"a\", \"b\")",
+ "commands start"},
+{"commands","cli command-line terminal install uninstall version","Start",
+ "Every command of the luc program.",
+ "luc <file.luc> [args]        run a script\n"
+ "luc -e \"<code>\"              run a snippet\n"
+ "luc help [topic]             this help without the prompt\n"
+ "luc --version                show the version\n"
+ "luc --libs                   list installed libraries\n"
+ "luc install -p [name]        add a package: window, ai, discord (menu if no name)\n"
+ "luc remove <name>            remove an installed library\n"
+ "luc install                  open the installer (repair / modify)\n"
+ "luc uninstall [-y|-n]        remove LUC\n"
+ "luc build in.luc -o out.exe  make a stand-alone .exe (Windows)\n"
+ "lcode [folder]               open the LCode editor",
+ NULL,
+ "run lcode import"},
+{"lua","differences from-lua lua-to-luc port convert","Start",
+ "Coming from Lua? What is different in LUC.",
+ "Lua                       LUC\n"
+ "local x = 1               create x = 1\n"
+ "for i = 1, 10 do          repeat 1, 1, 11 do   (or repeat 10 do)\n"
+ "for k, v in pairs(t) do   repeat k, v in t do\n"
+ "a .. b                    a +# b\n"
+ "#t                        len(t)\n"
+ "~=                        !=\n"
+ "{1, 2, 3}                 [1, 2, 3]   (lists start at 0)\n"
+ "{x = 1}                   {\"x\": 1}\n"
+ "Writing Lua syntax gives an error that tells you the LUC way.\n"
+ "tools/lua2luc converts a .lua file for you.",
+ NULL,
+ "create repeat strings list dict len"},
+/* ------------------------------------------------------------------ Basics */
+{"print","output show display echo write","Basics",
+ "Show values on the screen.",
+ "print(a, b, ...) prints values separated by tabs and ends the line.\n"
+ "io.write(\"text\") prints without a newline.\n"
+ "string.format(\"%d items\", n) builds formatted text (%d whole, %.2f decimals, %s text).",
+ "print(\"score:\", 42)\nio.write(\"no newline \")\nprint(string.format(\"%.2f%%\", 12.345))",
+ "strings types"},
+{"create","local variable var let declare assign","Basics",
+ "Make a variable.",
+ "create x = 10          a variable (local to the file / block)\n"
+ "create a, b = 1, 2    several at once\n"
+ "x = 20                change it later (no 'create' the second time)\n"
+ "x += 5                also -= *= /=\n"
+ "Without 'create' a new name becomes a global (not allowed under !strict).",
+ "create lives = 3\nlives -= 1\nprint(\"lives left:\", lives)",
+ "types function !strict"},
+{"types","type nil boolean number true false","Basics",
+ "The kinds of values: number, string, list, dict, bool, nil, function.",
+ "42  3.14          number\n"
+ "\"hi\"  'hi'        string (text)\n"
+ "[1, 2, 3]         list (0-based)\n"
+ "{\"a\": 1}          dict (key -> value)\n"
+ "true  false       bool\n"
+ "nil               nothing\n"
+ "type(x) tells which: \"number\", \"string\", \"list\", \"table\" (dict), \"boolean\", \"nil\", \"function\".",
+ "print(type(1), type(\"a\"), type([1]), type({\"k\": 1}), type(nil))",
+ "strings list dict numbers"},
+{"strings","string text join concat +# .. quote str","Basics",
+ "Text, and joining text with +#.",
+ "\"double\" or 'single' quotes. \\n is a new line, \\t a tab.\n"
+ "Join with +#:  \"Hi \" +# name   (numbers turn into text: \"n=\" +# 5 is \"n=5\").\n"
+ "Lua's '..' is an error in LUC - use +#.\n"
+ "Useful: s:upper()  s:lower()  s:len()  s:sub(1, 3) (letters 1-3: text positions start at 1)\n"
+ "        s:split(\",\")  s:find(\"x\")  string.gsub(s, \"a\", \"b\") replaces text\n"
+ "        s:trim()  s:startswith(\"a\")  s:contains(\"b\")  s:reverse()  tostring(x)  tonumber(s)",
+ "create name = \"luc\"\nprint(\"Hi \" +# name:upper() +# \"!\")\nprint((\"a,b,c\"):split(\",\"))",
+ "string print types"},
+{"numbers","number math arithmetic operator plus minus divide modulo power","Basics",
+ "Arithmetic: + - * / % ^ and rounding.",
+ "1 + 2   7 - 3   2 * 4   7 / 2 (= 3.5)   7 % 3 (= 1, remainder)   2 ^ 10 (= 1024)\n"
+ "math.floor(3.7) = 3   math.ceil(3.2) = 4   math.round(2.5)   math.abs(-4)\n"
+ "math.random(1, 6) a random whole number   math.sqrt(9)   math.pi\n"
+ "tonumber(\"42\") turns text into a number.",
+ "print(7 / 2, 7 % 3, 2 ^ 10, math.floor(7 / 2), math.random(1, 6))",
+ "math compare"},
+{"list","array lists append index","Basics",
+ "Ordered values: [1, 2, 3]. The first item is [0].",
+ "create xs = [10, 20, 30]\n"
+ "xs[0] is 10 (lists start at 0).  len(xs) is 3.\n"
+ "xs:append(40)  xs:pop()  xs:remove(20) (by value)  xs:contains(20)  xs:sort()\n"
+ "xs:reverse()  xs:extend([5, 6])  xs:clear()\n"
+ "xs[1:3] is a slice (items 1 and 2). Loop: repeat v, i in xs do ... end",
+ "create xs = [3, 1, 2]\nxs:append(5)\nxs:sort()\nprint(xs, xs[0], len(xs))\nrepeat v, i in xs do print(i, v) end",
+ "dict repeat len nums"},
+{"dict","table map object hash key value dictionary","Basics",
+ "Key -> value pairs: {\"name\": \"bo\", \"hp\": 10}.",
+ "create p = {\"name\": \"bo\", \"hp\": 10}\n"
+ "p.hp  or  p[\"hp\"]  reads;  p.hp = 5  writes;  p.new = 1  adds.\n"
+ "p:keys()  p:values()  len(p)\n"
+ "Loop: repeat key, value in p do ... end",
+ "create p = {\"name\": \"bo\", \"hp\": 10}\np.hp -= 3\nrepeat k, v in p do print(k, v) end",
+ "list repeat preset"},
+{"len","length size count #","Basics",
+ "How many: len(list), len(dict), len(\"text\").",
+ "len([1, 2, 3]) is 3, len(\"hey\") is 3, len({\"a\": 1}) is 1.\n"
+ "Lua's #x is an error in LUC - use len(x).",
+ "print(len([1, 2, 3]), len(\"hey\"), len({\"a\": 1}))",
+ "list dict strings"},
+{"comments","comment note --","Basics",
+ "Notes in code: -- to the end of the line.",
+ "-- this is a comment\n"
+ "--[=[ a comment over\n"
+ "      several lines ]=]",
+ "-- nothing here runs\nprint(\"comments are skipped\") -- even after code",
+ "start"},
+/* ------------------------------------------------------------------ Control */
+{"if","else elseif condition then when","Control",
+ "Run code only when something is true.",
+ "if hp <= 0 then\n    print(\"game over\")\nelseif hp < 10 then\n    print(\"low\")\nelse\n    print(\"ok\")\nend\n"
+ "Combine with and / or / not. In if/while a single = also compares.",
+ "create hp = 7\nif hp <= 0 then print(\"game over\")\nelseif hp < 10 then print(\"low hp\")\nelse print(\"ok\") end",
+ "compare while repeat"},
+{"compare","== != < > <= >= and or not equal ~= boolean condition","Control",
+ "Comparing values and combining conditions.",
+ "==  equal     !=  not equal     <  >  <=  >=\n"
+ "and  both true     or  either true     not  flips\n"
+ "and binds tighter than or. Lua's ~= is an error - use !=.",
+ "create a, b = 3, 5\nprint(a == 3, a != b, a < b and b < 10, not (a > b))",
+ "if while"},
+{"while","loop until","Control",
+ "Repeat while a condition stays true.",
+ "while hp > 0 do\n    hp -= 1\nend\n"
+ "'break' leaves the loop early.",
+ "create n = 3\nwhile n > 0 do\n    print(\"n =\", n)\n    n -= 1\nend",
+ "repeat break if"},
+{"repeat","for loop times range iterate each pairs ipairs","Control",
+ "The counting / each-item loop (LUC's only 'for').",
+ "repeat 5 do ... end              i = 0, 1, 2, 3, 4\n"
+ "repeat 2, 10 do ... end          step 2, up to (not incl.) 10: 0 2 4 6 8\n"
+ "repeat 1, 5, 9 do ... end        step 1 from 5 to 8\n"
+ "repeat 1(\"k\"), 3 do ... end      name the counter k instead of i\n"
+ "repeat v, i in list do ... end   each item (and its index)\n"
+ "repeat k, v in dict do ... end   each key and value",
+ "repeat 3 do print(\"lap\", i) end\nrepeat v, i in [\"a\", \"b\"] do print(i, v) end",
+ "while list dict break"},
+{"break","stop exit loop","Control",
+ "Leave a loop early.",
+ "repeat 100 do\n    if i == 3 then break end\nend",
+ "repeat 10 do\n    if i == 3 then break end\n    print(i)\nend",
+ "repeat while"},
+/* ------------------------------------------------------------------ Functions */
+{"function","func def method return call anonymous lambda create.function","Functions",
+ "Reusable code that takes inputs and gives back a value.",
+ "create function add(a, b)\n    return a + b\nend\nadd(2, 3) is 5.\n"
+ "Several results: return x, y.   Any number of inputs: function f(...).\n"
+ "Functions are values: create sq = function(x) return x * x end\n"
+ "Write one in place: create.function( code ) - its inputs are in '...':\n"
+ "  create hi = create.function( print(\"hi \" +# ...) )",
+ "create function area(w, h)\n    return w * h\nend\nprint(area(3, 4))",
+ "command connect create"},
+{"command","procedure run block","Functions",
+ "A procedure: it does something and never returns a value.",
+ "import libs\ncommand greet(name)\n    print(\"hi \" +# name)\nend\n"
+ "Call it: greet(\"bo\"), run greet(\"bo\"), bare: greet \"bo\", or block: greet: ... end.\n"
+ "Needs 'import libs' first.",
+ "import libs\ncommand greet(name)\n    print(\"hi \" +# name)\nend\ngreet(\"bo\")\nrun greet(\"al\")",
+ "function libs"},
+{"connect","before forward hoist later","Functions",
+ "Use a preset or function that is written further down the file.",
+ "create e = connect(preset.page1())        presets are ready before any code runs\n"
+ "print(connect(function.add(2, 3)))        this line waits, then runs right after\n"
+ "create function add(a, b) ... end         'create function add'\n"
+ "Inside a function body the call runs when that function runs\n"
+ "(clear error if the function is not created yet).",
+ "print(connect(function.twice(21)))\ncreate function twice(x) return x * 2 end",
+ "preset function"},
+{"preset","settings config options setup","Functions",
+ "A named block of key: value settings, no code inside.",
+ "create preset page1()\n    title: Shop 1/2\n    color: 0x00ff00\nend\n"
+ "page1() or preset.page1() gives a fresh dict; page1({\"title\": \"x\"}) changes one value.\n"
+ "Text needs no quotes; numbers and true/false convert by themselves.\n"
+ "page1.add(\"Sword\", 50)  page1.remove(\"Sword\")  page1.remove(1)  page1.get(k)  page1.keys()",
+ "create preset hero()\n    name: Bo\n    hp: 100\nend\ncreate h = hero()\nprint(h.name, h.hp + 1)",
+ "dict connect"},
+{"task","async spawn wait background coroutine thread sleep delay","Functions",
+ "Run things side by side and wait without freezing.",
+ "task.spawn(function() ... end)   start a background task\n"
+ "task.wait(seconds)                pause this task (others keep running)\n"
+ "os.sleep(seconds) pauses everything.",
+ "task.spawn(function()\n    task.wait(0.1)\n    print(\"second\")\nend)\nprint(\"first\")",
+ "function"},
+/* ------------------------------------------------------------------ Errors */
+{"error","errors raise throw exception bug traceback","Errors",
+ "Stop with a message: error(\"text\").",
+ "error(\"bad input\") stops the program with that message (and the line).\n"
+ "assert(x > 0, \"x must be positive\") stops when the condition is false.\n"
+ "Catch errors with pcall.\n"
+ "Reading an error report:\n"
+ "  error[call]: what went wrong (kind in [ ]: syntax, call, index, type, argument)\n"
+ "   --> file:line:column  then the code, with ^^^ under the exact spot\n"
+ "   = help: how to fix it    = note: more facts, and the call stack (who called whom)\n"
+ "Set NO_COLOR=1 for a report without colors.",
+ "create ok, msg = pcall(function() error(\"boom\") end)\nprint(ok, msg)",
+ "pcall !strict"},
+{"pcall","try catch protect safe","Errors",
+ "Run a function and catch its error instead of stopping.",
+ "create ok, result = pcall(f, arg1, arg2)\n"
+ "ok is true and result is f's value - or ok is false and result is the error text.",
+ "create ok, err = pcall(function() return 1 + nil end)\nprint(ok, err)",
+ "error"},
+{"!strict","strict","Errors",
+ "Put !strict on line 1 for stricter checks.",
+ "Variables need 'create', dict keys need quotes, bare 'function f()' is not allowed,\n"
+ "Python's True/False/None are rejected. Catches typos early.\n"
+ "!karatsuba on line 1 makes * of huge integer strings exact.",
+ NULL,
+ "create error"},
+/* ------------------------------------------------------------------ Libraries */
+{"import","library module lib require use load package","Libraries",
+ "Load a library.",
+ "import nums                 math helpers: random, list, matrix, sets, finance...\n"
+ "import window(\"w\")          graphics - binds the short name w\n"
+ "import net(\"n\")  import ai  import discord(\"bot\")\n"
+ "Big libraries need installing once: luc install -p window | ai | discord.\n"
+ "Your own code: create m = require(\"file\") loads file.luc next to the script.",
+ "import nums\nprint(random.randomInt(1, 6), search.order([3, 1, 2]))",
+ "nums window ai net discord libs"},
+{"nums","numpy utils helpers","Libraries",
+ "import nums: random, list, search, matrix, sets, finance, string, time.",
+ "After import nums these groups are globals (and also nums.matrix, nums.random...).\n"
+ "Topics: random list matrix search sets finance string time math.",
+ "import nums\nprint(matrix.add([[1, 2]], [[10, 20]]), sets.union([1, 2], [2, 3]))",
+ "random matrix search sets finance math"},
+{"math","floor ceil sqrt sin cos abs round pi stats","Libraries",
+ "Built-in math (no import needed).",
+ "math.floor/ceil/round/abs/sqrt/sin/cos/tan/atan2/log/exp, math.pi, math.huge\n"
+ "math.random(), math.random(n), math.random(a, b)\n"
+ "Stats: math.sum/mean/median/mode/variance/stdDev/percentile(list, p)\n"
+ "Big numbers: math.karatsuba(\"123...\", \"456...\"), math.factorial(50), math.bigpow(2, 100)",
+ "print(math.sqrt(16), math.mean([1, 2, 3, 4]), math.factorial(20))",
+ "numbers nums"},
+{"string","text-library split trim format","Libraries",
+ "string.* text helpers (also as methods: s:upper()).",
+ "string.split(s, \",\")  trim  upper  lower  sub  find  rep  reverse  format\n"
+ "startswith  endswith  contains  gsub  match  gmatch  tohex  fromhex",
+ "print(string.trim(\"  hi  \"), string.rep(\"ab\", 3), (\"x-y\"):split(\"-\")[1])",
+ "strings"},
+{"random","rand dice shuffle","Libraries",
+ "Random numbers (math.random, or random.* after import nums).",
+ "math.random(1, 6)   no import needed.\n"
+ "After import nums: random.randomInt(a, b)  random.uniform(a, b)  random.choice(list)\n"
+ "random.shuffle(list)  random.seed(n)  random.normal(mean, sd)",
+ "import nums\nrandom.seed(1)\nprint(random.randomInt(1, 6), random.choice([\"a\", \"b\", \"c\"]))",
+ "nums math"},
+{"matrix","linear algebra matmul vector numpy","Libraries",
+ "Matrices as nested lists (import nums).",
+ "matrix.matMul(a, b)  transpose  det  inverse  solve  dot  norm  eigen  qr  svd\n"
+ "Element-wise: matrix.add  sub  mul  div  pow  relu  sigmoid  tanh  softmax  sum  mean  apply",
+ "import nums\nprint(matrix.matMul([[1, 2], [3, 4]], [[1], [1]]), matrix.det([[1, 2], [3, 4]]))",
+ "nums ai"},
+{"search","sort order find filter","Libraries",
+ "Searching and ordering lists (import nums).",
+ "search.order(list) sorts highest first   orderIndex(list) positions, lowest first\n"
+ "maxIndex  minIndex  insertIndex(sorted, v)\n"
+ "distinct(list)  findNonzero(list)  filter(list, function(x) return x > 0 end)",
+ "import nums\nprint(search.order([3, 1, 2]), search.maxIndex([4, 9, 2]))",
+ "nums list"},
+{"sets","union intersect","Libraries",
+ "Set math on lists (import nums).",
+ "sets.union(a, b)  intersect  difference  symmetricDiff  isSubset  isSuperset  isDisjoint",
+ "import nums\nprint(sets.intersect([1, 2, 3], [2, 3, 4]))",
+ "nums"},
+{"finance","money loan payment interest","Libraries",
+ "Excel-style money math (import nums).",
+ "finance.payment(rate, n, pv)  presentValue  futureValue  netPresentValue(rate, flows)\n"
+ "internalRate(flows)  interestRate  periodCount  compound(p, rate, n)  discount",
+ "import nums\nprint(finance.payment(0.05 / 12, 60, 10000))",
+ "nums"},
+{"time","date clock now timer","Libraries",
+ "Clocks and dates.",
+ "os.time() seconds since 1970   os.now() precise seconds   os.clock() CPU time\n"
+ "os.date(\"%Y-%m-%d\")   after import nums: time.dateString(ts, fmt)  time.timeSpan(a, b)",
+ "print(os.date(\"%Y-%m-%d\"), os.time() > 0)",
+ "task"},
+{"ai","lanternl neural network train model machine-learning rl reinforcement","Libraries",
+ "import ai: lanternl - train neural networks and language models.",
+ "luc install -p ai first.\n"
+ "ai.LMTrain({\"data\": text, \"epochs\": 5}):run() trains a small text model.\n"
+ "ai.rl.env / ai.rl.agent: an AI learns your game (demos/ai_libaries/ai_race.luc).\n"
+ "GPU: \"backend\": \"gpu\" (Linux + NVIDIA), several GPUs: \"gpus\": 2.\n"
+ "More: demos/ai_libaries/ and luc_modules/README.txt.",
+ NULL,
+ "matrix import"},
+{"net","http web request download server socket tcp","Libraries",
+ "import net(\"n\"): HTTP and TCP.",
+ "n.get(url)  n.post(url, body, content_type, headers)  n.request(method, url, ...)\n"
+ "n.serve(port) for a server. Examples: demos/net_libaries/.",
+ NULL,
+ "import"},
+{"window","graphics game draw sdl screen sprite sound key mouse","Libraries",
+ "import window(\"w\"): 2D games and drawing.",
+ "luc install -p window first.\n"
+ "w.start(\"Title\", 800, 600)  while w.running() do  w.clear(\"navy\")  w.circle(x, y, r, \"yellow\")\n"
+ "w.rect  line  text  triangle  ellipse  image  key(\"left\")  key_pressed(\"space\")  mouse  w.update()  end\n"
+ "Examples: demos/window_libaries/pong.luc, minesweeper.luc.",
+ NULL,
+ "import"},
+{"discord","bot chat slash","Libraries",
+ "import discord(\"bot\"): Discord bots.",
+ "luc install -p discord first.\n"
+ "bot:run(\"TOKEN\") (or bot:run() reads DISCORD_TOKEN)\n"
+ "while bot.on do if bot.prefix(\"!\") == \"ping\" then bot.msg:send(\"pong\") end end\n"
+ "Any message: bot.allowed(\"general\", create.function( if bot.msg.is(\"hi\") then ... end ))\n"
+ "  bot.msg.is(\"hi\") = exact text, bot.msg.has(\"bro\") = has that word; add channels after the text.\n"
+ "Slash commands, buttons, embeds, store: demos/discord_libaries/.",
+ NULL,
+ "preset import"},
+{"libs","make get pack luic user-library share","Libraries",
+ "Your own libraries: make / get / pack.",
+ "import libs, then 'make add' as the first code line makes the file a part;\n"
+ "'get add, sub' loads parts; 'pack mymath' bundles them into mymath.luic to share.\n"
+ "Examples: demos/libs_libaries/.",
+ NULL,
+ "import command"},
+/* ------------------------------------------------------------------ Tools */
+{"lcode","editor ide edit code vscode","Tools",
+ "LCode, the built-in editor: lcode [folder].",
+ "Open:  lcode .   (or type lcode in this prompt)\n"
+ "Files: Ctrl+S save, F5 save and run, F6 next error, Ctrl+F find, Ctrl+Z / Ctrl+Y undo / redo.\n"
+ "Panes: Ctrl+E switch, Ctrl+B hide the file tree, Ctrl+` terminal.\n"
+ "Commands in the terminal: :help  :setting  :theme  :find  :pfind  :plugin  :git  :run\n"
+ "Brackets and quotes close by themselves (turn off in :setting).",
+ NULL,
+ "commands"},
+{NULL,NULL,NULL,NULL,NULL,NULL,NULL}
 };
 
+/* ---- help desk ------------------------------------------------------------------
+   help                 overview of every topic, by group
+   <topic>              a topic page (summary, explanation, example, related)
+   try [topic]          run the example of the last (or named) topic
+   search <words>       find topics mentioning the words
+   anything else        Lua words, typos and questions are matched to topics       */
+
+static int hd_color=0;
+#define HD_T(s)  (hd_color?"\x1b[1;36m" s "\x1b[0m":s)
+static const char *hd_on(const char *c){ return hd_color?c:""; }
+static const char *hd_off(void){ return hd_color?"\x1b[0m":""; }
+
+static void hd_lower(const char *in,char *out,size_t cap){
+    size_t n=0;
+    for(;*in&&n+1<cap;in++) out[n++]=(char)tolower((unsigned char)*in);
+    out[n]=0;
+}
+/* word w (len n) appears in the space separated list */
+static int hd_inlist(const char *list,const char *w,size_t n){
+    const char *p=list;
+    while(p&&*p){
+        while(*p==' ') p++;
+        const char *e=p; while(*e&&*e!=' ') e++;
+        if((size_t)(e-p)==n&&!strncmp(p,w,n)) return 1;
+        p=e;
+    }
+    return 0;
+}
+static const HelpTopic *hd_exact(const char *k){
+    for(const HelpTopic *t=HELP_TOPICS;t->name;t++)
+        if(!strcmp(t->name,k)) return t;
+    for(const HelpTopic *t=HELP_TOPICS;t->name;t++)
+        if(hd_inlist(t->alias,k,strlen(k))) return t;
+    return NULL;
+}
+static int hd_dist(const char *a,const char *b){          /* edit distance, capped */
+    int la=(int)strlen(a), lb=(int)strlen(b);
+    if(la>30||lb>30) return 99;
+    int d[32][32];
+    for(int i=0;i<=la;i++) d[i][0]=i;
+    for(int j=0;j<=lb;j++) d[0][j]=j;
+    for(int i=1;i<=la;i++) for(int j=1;j<=lb;j++){
+        int c=d[i-1][j-1]+(a[i-1]!=b[j-1]);
+        if(d[i-1][j]+1<c) c=d[i-1][j]+1;
+        if(d[i][j-1]+1<c) c=d[i][j-1]+1;
+        d[i][j]=c;
+    }
+    return d[la][lb];
+}
+/* case-insensitive "word w occurs in text" */
+static int hd_textword(const char *text,const char *w){
+    size_t n=strlen(w);
+    if(n<3) return 0;
+    for(const char *p=text;*p;p++){
+        size_t i=0;
+        while(i<n&&p[i]&&tolower((unsigned char)p[i])==w[i]) i++;
+        if(i==n) return 1;
+    }
+    return 0;
+}
+static const char *HD_STOP=" a an the to in of is it do i how what can my me and or with for on make use get ";
+static int hd_stop(const char *w){
+    char b[48]; if(strlen(w)>30) return 0;
+    snprintf(b,sizeof b," %s ",w);
+    return strstr(HD_STOP,b)!=NULL;
+}
+/* score every topic against the words of a question */
+static int hd_rank(const char *q,const HelpTopic **best,int maxn){
+    char low[256]; hd_lower(q,low,sizeof low);
+    int score[128]={0}; int nt=0;
+    for(const HelpTopic *t=HELP_TOPICS;t->name;t++) nt++;
+    const char *p=low;
+    while(*p){
+        while(*p&&!(isalnum((unsigned char)*p)||*p=='!'||*p=='+'||*p=='#'||*p=='.'||*p=='~'||*p=='=')) p++;
+        const char *e=p;
+        while(*e&&(isalnum((unsigned char)*e)||*e=='!'||*e=='+'||*e=='#'||*e=='.'||*e=='~'||*e=='='||*e=='-')) e++;
+        size_t n=(size_t)(e-p);
+        if(n>0&&n<40){
+            char w[40]; memcpy(w,p,n); w[n]=0;
+            if(!hd_stop(w)){
+                int i=0;
+                for(const HelpTopic *t=HELP_TOPICS;t->name;t++,i++){
+                    if(!strcmp(t->name,w)) score[i]+=10;
+                    else if(hd_inlist(t->alias,w,n)) score[i]+=7;
+                    else if(n>=4&&hd_dist(t->name,w)<=1) score[i]+=5;
+                    if(hd_textword(t->sum,w)) score[i]+=3;
+                    if(hd_textword(t->body,w)) score[i]+=1;
+                }
+            }
+        }
+        p=e; if(*p) p++;
+    }
+    int got=0;
+    for(int k=0;k<maxn;k++){
+        int bi=-1,bs=0;
+        for(int i=0;i<nt;i++) if(score[i]>bs){ bs=score[i]; bi=i; }
+        if(bi<0) break;
+        best[got++]=&HELP_TOPICS[bi]; score[bi]=0;
+    }
+    return got;
+}
+/* closest names for a single mistyped word */
+static int hd_near(const char *k,const HelpTopic **best,int maxn){
+    int got=0;
+    for(int lim=1;lim<=2&&got<maxn;lim++)
+        for(const HelpTopic *t=HELP_TOPICS;t->name&&got<maxn;t++){
+            int d=hd_dist(t->name,k);
+            int dup=0; for(int i=0;i<got;i++) if(best[i]==t) dup=1;
+            if(!dup&&d==lim&&(int)strlen(k)>=3) best[got++]=t;
+        }
+    for(const HelpTopic *t=HELP_TOPICS;t->name&&got<maxn;t++){          /* prefix: "func" */
+        int dup=0; for(int i=0;i<got;i++) if(best[i]==t) dup=1;
+        if(!dup&&strlen(k)>=3&&!strncmp(t->name,k,strlen(k))) best[got++]=t;
+    }
+    return got;
+}
+
+static void hd_overview(void){
+    printf("%sLUC help%s - type a topic below, a Lua word (for, local, ..), or a question.\n",
+           hd_on("\x1b[1;36m"),hd_off());
+    for(int c=0;HELP_CATS[c];c++){
+        printf("  %s%-10s%s",hd_on("\x1b[1m"),HELP_CATS[c],hd_off());
+        int col=12;
+        for(const HelpTopic *t=HELP_TOPICS;t->name;t++){
+            if(strcmp(t->cat,HELP_CATS[c])) continue;
+            int w=(int)strlen(t->name)+2;
+            if(col+w>92){ printf("\n%12s",""); col=12; }
+            printf("%s  ",t->name); col+=w;
+        }
+        printf("\n");
+    }
+    printf("  %stry%s runs a topic's example   %ssearch <words>%s finds topics   %sback%s / %sexit%s leave\n",
+           hd_on("\x1b[33m"),hd_off(),hd_on("\x1b[33m"),hd_off(),hd_on("\x1b[33m"),hd_off(),hd_on("\x1b[33m"),hd_off());
+}
+
+static void hd_indent(const char *text,const char *pre){
+    const char *p=text;
+    while(*p){
+        const char *e=strchr(p,'\n'); size_t n=e?(size_t)(e-p):strlen(p);
+        printf("%s%.*s\n",pre,(int)n,p);
+        p+=n; if(*p) p++;
+    }
+}
+
+static void hd_page(const HelpTopic *t){
+    printf("\n%s%s%s - %s\n",hd_on("\x1b[1;36m"),t->name,hd_off(),t->sum);
+    hd_indent(t->body,"  ");
+    if(t->ex){
+        printf("%s  example%s (type %stry%s to run it):\n",hd_on("\x1b[1m"),hd_off(),hd_on("\x1b[33m"),hd_off());
+        printf("%s",hd_on("\x1b[32m"));
+        hd_indent(t->ex,"    ");
+        printf("%s",hd_off());
+    }
+    if(t->see&&*t->see) printf("  %ssee also:%s %s\n",hd_on("\x1b[2m"),hd_off(),t->see);
+    printf("\n");
+}
+
+static void hd_list(const HelpTopic **b,int n){
+    for(int i=0;i<n;i++) printf("  %s%-10s%s %s\n",hd_on("\x1b[1;36m"),b[i]->name,hd_off(),b[i]->sum);
+}
+
+static int repl_eval(const char *src,int quiet_incomplete);
+
+/* answer one line typed in the help desk (or after `help ` in the shell);
+   *last remembers the topic for `try` */
+static void hd_answer(const char *line,const HelpTopic **last){
+    char q[256]; size_t n=0;
+    while(*line==' '||*line=='\t') line++;
+    for(;line[n]&&n+1<sizeof q;n++) q[n]=line[n];
+    while(n&&(q[n-1]==' '||q[n-1]=='\t'||q[n-1]=='?')) n--;
+    q[n]=0;
+    char low[256]; hd_lower(q,low,sizeof low);
+    if(!low[0]||!strcmp(low,"help")||!strcmp(low,"topics")||!strcmp(low,"?")){ hd_overview(); return; }
+    if(!strncmp(low,"try",3)&&(low[3]==0||low[3]==' ')){
+        const char *arg=low+3; while(*arg==' ') arg++;
+        const HelpTopic *t=*arg?hd_exact(arg):*last;
+        if(!t){ printf("Open a topic first (for example: list), then type try.\n"); return; }
+        if(!t->ex){ printf("'%s' has no example that runs here - read it with: %s\n",t->name,t->name); return; }
+        printf("%s> running the '%s' example%s\n",hd_on("\x1b[2m"),t->name,hd_off());
+        repl_eval(t->ex,0);
+        *last=t;
+        return;
+    }
+    if(!strncmp(low,"search ",7)){
+        const HelpTopic *b[8]; int k=hd_rank(low+7,b,8);
+        if(!k) printf("Nothing mentions '%s'. Type help for the list of topics.\n",low+7);
+        else hd_list(b,k);
+        return;
+    }
+    const HelpTopic *t=hd_exact(low);
+    if(t){ hd_page(t); *last=t; return; }
+    /* Lua habits get a direct answer */
+    if(!strcmp(low,"..")||!strcmp(low,"~=")||!strcmp(low,"#")){
+        t=hd_exact(!strcmp(low,"..")?"strings":!strcmp(low,"~=")?"compare":"len");
+        hd_page(t); *last=t; return;
+    }
+    const HelpTopic *b[4]; int k=0;
+    if(!strchr(low,' ')) k=hd_near(low,b,3);
+    if(k==1&&!strchr(low,' ')){
+        printf("(no topic '%s' - showing '%s')\n",q,b[0]->name);
+        hd_page(b[0]); *last=b[0]; return;
+    }
+    if(k==0) k=hd_rank(low,b,3);
+    if(k==0){ printf("No help for '%s'. Type help to see every topic.\n",q); return; }
+    if(k==1||strchr(low,' ')){
+        /* a question: show the best page, list the others */
+        hd_page(b[0]); *last=b[0];
+        if(k>1){ printf("Also related:\n"); hd_list(b+1,k-1); }
+        return;
+    }
+    printf("Did you mean:\n"); hd_list(b,k);
+}
+
 static void repl_help_loop(void){
-    char buf[512], key[64];
-    printf("Welcome to the LUC help desk. Type a keyword (try: print) for language help,\n"
-           "or type `commands` to see the CLI and interactive commands. Use `command`\n"
-           "for procedure syntax. Type `back` to return or `exit` to quit.\n");
+    char buf[512];
+    const HelpTopic *last=NULL;
+    hd_color=luc_stdout_console();
+    hd_overview();
     for(;;){
         if(!repl_readline("|  help \xe2\x9d\xaf ",buf,sizeof buf)) return;
-        help_key(buf,key,sizeof key);
-        if(!key[0]) continue;
-        if(!strcmp(key,"exit")||!strcmp(key,"quit")) return;
-        if(!strcmp(key,"back")) return;
-        if(!strcmp(key,"help")){ printf("Try: print, create, import, command, commands, lcode, or math.\n"); continue; }
-        const HelpTopic *t; for(t=HELP_TOPICS;t->name;t++) if(!strcmp(t->name,key)) break;
-        if(t->name) printf("%s\n",t->info);
-        else printf("No help for '%s'. Try: print create import command commands repeat function task math string.\n",key);
+        char low[64]; hd_lower(buf,low,sizeof low);
+        char *p=low; while(*p==' ') p++;
+        size_t n=strlen(p); while(n&&(p[n-1]==' '||p[n-1]=='\t')) p[--n]=0;
+        if(!strcmp(p,"exit")||!strcmp(p,"quit")||!strcmp(p,"back")||!strcmp(p,"q")) return;
+        hd_answer(buf,&last);
     }
+}
+
+/* `luc help [topic words]` outside the prompt */
+static int cmd_help(int argc,char **argv,int first){
+    char q[256]; q[0]=0;
+    for(int i=first;i<argc;i++){
+        if(strlen(q)+strlen(argv[i])+2>=sizeof q) break;
+        if(q[0]) strcat(q," ");
+        strcat(q,argv[i]);
+    }
+    const HelpTopic *last=NULL;
+    hd_color=luc_stdout_console();
+    if(!strncmp(q,"try",3)){ printf("Use try inside the help desk (run: luc, then help).\n"); return 0; }
+    hd_answer(q,&last);
+    return 0;
+}
+
+/* ---- the luc prompt runs code ----------------------------------------------------
+   An expression shows its value; statements run; blocks continue on the next lines.
+   A top-level `create x = ...` keeps x for the next lines (it becomes a global here). */
+static void repl_show(Value v,int top){
+    if(v.t==LT_STR&&top){
+        Str *s=AS_STR(v);
+        printf("%s\"%.*s\"%s",hd_on("\x1b[32m"),(int)s->len,s->s,hd_off());
+        return;
+    }
+    Str *s=tostr(v);
+    fwrite(s->s,1,(size_t)s->len,stdout);
+}
+/* compile+run; 1 ok, 0 error, -1 incomplete (needs more lines; only when quiet_incomplete) */
+static int repl_eval(const char *src,int quiet_incomplete){
+    LucState *L=V.mainco;
+    ErrJmp ej; ej.prev=V.errjmp; V.errjmp=&ej;
+    volatile int savenci=L->nci, savetop=L->top, savec=g_cdepth;
+    volatile int phase=0;
+    static char experr[512];            /* why the "return <line>" try failed */
+    experr[0]=0;
+    size_t sl=strlen(src);
+    char *expr=(char*)lmalloc(sl+16);
+    memcpy(expr,"return ",7); memcpy(expr+7,src,sl+1);
+    if(setjmp(ej.jb)==0){
+        Closure *cl=NULL;
+        phase=1;
+        {   /* try as an expression first: 1 + 2 shows 3 */
+            ErrJmp e2; e2.prev=V.errjmp; V.errjmp=&e2;
+            if(setjmp(e2.jb)==0){ cl=luc_compile(expr,(int)strlen(expr),"prompt"); V.errjmp=e2.prev;
+                                  luc_dg_add_source("prompt",src,(int)sl); }
+            else { V.errjmp=e2.prev; cl=NULL;
+                   Str *em=tostr(V.errval); snprintf(experr,sizeof experr,"%s",em->s); }
+        }
+        int isexpr = cl!=NULL;
+        phase=2;
+        if(!cl) cl=luc_compile(src,(int)sl,"prompt");
+        phase=3;
+        int base=L->top;
+        ensure_stack(L,base+64);
+        L->stack[base]=mkobj(LT_FUNC,cl);
+        V.cur=L;
+        int n=vm_call(L,base,0,isexpr?-1:0);
+        sched_run();
+        if(isexpr&&n>0){
+            for(int i=0;i<n;i++){ if(i) printf("\t"); repl_show(L->stack[base+i],1); }
+            printf("\n");
+        }
+        fflush(stdout);
+        L->top=savetop;
+        V.errjmp=ej.prev;
+        free(expr);
+        return 1;
+    }
+    V.errjmp=ej.prev;
+    L->nci=savenci; L->top=savetop; g_cdepth=savec;
+    free(expr);
+    fflush(stdout);
+    Str *msg=tostr(V.errval);
+    /* "... near '<eof>'": the code just stops early, more lines may finish it */
+    int incomplete = strstr(msg->s,"near '<eof>'")||strstr(msg->s,"unfinished long")||
+                     (phase==2&&strstr(experr,"near '<eof>'"));   /* "1 +" : unfinished expression */
+    if(phase==2&&quiet_incomplete&&incomplete) return -1;
+    if(phase==2&&strstr(experr,"near '<eof>'")&&!strstr(msg->s,"near '<eof>'")) msg=str_fromc(experr);
+    luc_report_error(msg->s,NULL);
+    /* point Lua users and typos at help */
+    if(strstr(msg->s,"Lua syntax")) fprintf(stderr,"%s  (type: help lua)%s\n",hd_on("\x1b[2m"),hd_off());
+    return 0;
+}
+
+/* `create x = 1` at the prompt keeps x for later lines: drop the leading create */
+static void repl_rewrite(char *line){
+    char *p=line; while(*p==' '||*p=='\t') p++;
+    if(strncmp(p,"create",6)||!(p[6]==' '||p[6]=='\t')) return;
+    char *q=p+6; while(*q==' '||*q=='\t') q++;
+    if(!strncmp(q,"preset",6)&&(q[6]==' '||q[6]=='\t')) return;   /* preset keeps its form */
+    if(!strncmp(q,"command",7)&&(q[7]==' '||q[7]=='\t')) return;
+    memmove(p,q,strlen(q)+1);                                      /* create function f -> function f */
 }
 
 #if defined(_WIN32)
@@ -5482,17 +7282,37 @@ static void repl_help_loop(void){
 static void lcode_cmd(const char *line);
 
 static void interactive_shell(void){
-    char buf[512], key[64];
+    char buf[1024];
+    char *acc=NULL; size_t an=0, acap=0;
+    hd_color=luc_stdout_console();
+    printf("%sType LUC code to run it, or help to learn LUC.%s\n",hd_on("\x1b[2m"),hd_off());
     for(;;){
-        if(!repl_readline("|  \xe2\x9d\xaf ",buf,sizeof buf)) return;
-        help_key(buf,key,sizeof key);
-        if(!key[0]) continue;
-        if(!strcmp(key,"exit")||!strcmp(key,"quit")) return;
-        if(!strcmp(key,"help")){ repl_help_loop(); continue; }
-        if(!strcmp(key,"credit")||!strcmp(key,"credits")){ printf("made by hsusulist\n"); continue; }
-        if(!strcmp(key,"license")||!strcmp(key,"licence")){ printf("%s",LUC_LICENSE); continue; }
-        if(!strcmp(key,"lcode")||!strcmp(key,"lccode")){ lcode_cmd(buf); continue; }
-        printf("I know: help, lcode, credit, license. (Type 'exit' to quit.)\n");
+        if(!repl_readline(acc?"|  \xe2\x80\xa6 ":"|  \xe2\x9d\xaf ",buf,sizeof buf)) { free(acc); return; }
+        if(!acc){
+            char low[1024]; hd_lower(buf,low,sizeof low);
+            char *k=low; while(*k==' '||*k=='\t') k++;
+            size_t kn=strlen(k); while(kn&&(k[kn-1]==' '||k[kn-1]=='\t')) k[--kn]=0;
+            if(!kn) continue;
+            if(!strcmp(k,"exit")||!strcmp(k,"quit")||!strcmp(k,"exit()")||!strcmp(k,"quit()")) return;
+            if(!strcmp(k,"help")||!strcmp(k,"help()")){ repl_help_loop(); continue; }
+            if(!strncmp(k,"help ",5)){ const HelpTopic *last=NULL; hd_answer(k+5,&last); continue; }
+            if(!strcmp(k,"credit")||!strcmp(k,"credits")){ printf("made by hsusulist\n"); continue; }
+            if(!strcmp(k,"license")||!strcmp(k,"licence")){ printf("%s",LUC_LICENSE); continue; }
+            if(!strcmp(k,"clear")||!strcmp(k,"cls")){ printf("\x1b[2J\x1b[H"); fflush(stdout); continue; }
+            if(!strcmp(k,"lcode")||!strcmp(k,"lccode")||!strncmp(k,"lcode ",6)||!strncmp(k,"lccode ",7)){
+                char *b2=buf; while(*b2==' '||*b2=='\t') b2++;
+                lcode_cmd(b2); continue;
+            }
+            repl_rewrite(buf);
+        }
+        size_t bl=strlen(buf);
+        if(an+bl+2>acap){ acap=(an+bl+2)*2; acc=(char*)lrealloc(acc,acap); }
+        memcpy(acc+an,buf,bl); an+=bl; acc[an++]='\n'; acc[an]=0;
+        /* an empty line inside an unfinished block: run it anyway to show the error */
+        int force = (bl==0);
+        int r=repl_eval(acc,!force);
+        if(r==-1) continue;
+        free(acc); acc=NULL; an=0; acap=0;
     }
 }
 
@@ -5853,7 +7673,11 @@ static int cmd_lcode_uninstall(int argc,char **argv,int first){
 }
 #endif
 
+int    luc_argc=0;
+char **luc_argv=NULL;
+
 int main(int argc,char **argv){
+    luc_argc=argc; luc_argv=argv;
     luc_win_attach_console();
     luc_win_utf8_console();
     if(argc>0) snprintf(g_exepath,sizeof g_exepath,"%s",argv[0]);
@@ -5895,6 +7719,8 @@ int main(int argc,char **argv){
         print_help();
         return 0;
     }
+    if(strcmp(argv[1],"help")==0)
+        return cmd_help(argc,argv,2);
     if(strcmp(argv[1],"--libs")==0)
         return luc_cmd_libs();
     if(strcmp(argv[1],"remove")==0)

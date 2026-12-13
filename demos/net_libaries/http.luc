@@ -6,7 +6,7 @@ import net("n")
 create page, code = n.get("https://example.com")
 if page == nil then
     -- no internet, bad certificate, TLS problem...: n.get returns nil and the reason
-    print("request failed: " .. tostring(code))
+    print("request failed: " +# tostring(code))
 else
     print(code)
     print(len(page))

@@ -1,16 +1,30 @@
-/* LCode implementation; included by luc_core.c to share editor internals. */
+/* LCode implementation; included by luc_core.c to share editor internals.
+   One source for every platform: Windows uses the console API directly,
+   Linux/macOS get the same API from ../lcode-linux/lcode_posix.h. */
+#if !defined(_WIN32)
+#include "../lcode-linux/lcode_posix.h"
+#endif
+#include <sys/types.h>
+#include <sys/stat.h>   /* stat(): notice files changed on disk */
 #if defined(_WIN32)
+#  define ED_S "\\"        /* path separator inside a format string */
+#  define ED_C '\\'
+#else
+#  define ED_S "/"
+#  define ED_C '/'
+#endif
+#if 1
 /* Tiny editor (`edit file.luc`); .luc/.lua/.py, UTF-8 safe */
 
-typedef struct { char *b; size_t len, cap; } EdLine;
+typedef struct { char *b; size_t len, cap; unsigned char fold; } EdLine;   /* fold: block hidden */
 
 /* Parked buffer for unsaved file switch */
-typedef struct { EdLine *ln; size_t n, cap, cx, cy, top; int dirty; char *saved; size_t saved_len; char path[1024]; int is_binary; } EdStash;
+typedef struct { EdLine *ln; size_t n, cap, cx, cy, top; int dirty; char *saved; size_t saved_len; char path[1024]; int is_binary; long long disk_mt, disk_sz; } EdStash;
 
 typedef struct { const char *label; int id, disabled; } EdMenuItem;
 
 /* lcode plugin: a plugin/ folder with plugin.cfg (example: the built-in luc) */
-#define ED_PLUGMAX 8
+#define ED_PLUGMAX 32
 #define ED_SETMAX 8
 typedef struct {
     char name[64], author[64], desc[128];
@@ -24,14 +38,20 @@ typedef struct {
 #define ED_BINDMAX 16
 typedef struct { int ctrl, alt, shift; WORD vk; } EdBind;
 
-/* One undo step: whole-buffer snapshot (small files, so this stays cheap) */
-typedef struct { char *data; size_t len, cy, cx, top; int dirty; } EdUndo;
-#define ED_UNDOMAX 50   /* steps kept per buffer */
+/* One undo step. The newest step of each stack holds the whole buffer; older steps
+   are stored as a delta against the step above them (shared prefix/suffix + the
+   middle bytes), so a step costs about as much memory as the edit it undoes. */
+typedef struct {
+    char *data; size_t len, cy, cx, top; int dirty;
+    int delta; size_t pre, suf, base_len;
+} EdUndo;
+#define ED_UNDOMAX 500   /* steps kept per buffer */
 
-#define ED_LOGMAX 64  /* kept log lines (panel shows 1, or 3 when expanded) */
+#define ED_LOGMAX 5000  /* kept log lines: a heap ring, so long program output scrolls back */
 #define ED_SHHIST 32  /* shell command history */
 #define ED_PFIND_MAX 1000
-#define ED_DIAG_MAX 32
+#define ED_DIAG_MAX 128
+#define ED_TABMAX 256    /* open file tabs */
 #define ED_GITFILES 40   /* changed files listed in the :git modal */
 
 typedef struct {
@@ -58,11 +78,25 @@ typedef struct {
     size_t cx, cy;            /* Cursor: byte col, line */
     size_t top;               /* First visible line */
     size_t dleft;             /* H-scroll in display cols */
+    size_t goal_col; int goal_ok;   /* display column kept across Up/Down/PgUp/PgDn */
+    /* Syntax state (block comment / long string) at the start of each line, so a frame
+       resumes from the cache instead of rescanning the file from line 0 */
+    int *hls; size_t hls_cap, hls_valid; int hls_lang; EdLine *hls_ln;
+    /* Folding: fold_any = some line may be folded; rowmap = buffer line on each drawn row */
+    int fold_any; size_t rowmap[512]; int rowmap_n;
+    /* The open file as last read/written (mtime, size): a change on disk reloads it */
+    long long disk_mt, disk_sz; DWORD watch_tick; int disk_warned;
+    /* Look, set by plugin.cfg keys (scrollbar.*, fold.*, gutter.*) */
+    int sb_on, sb_style;            /* style: 0 thin, 1 half, 2 block, 3 line */
+    char sb_thumb[40], sb_track[40], sb_trackbg[40];
+    int fold_gutter; char fold_open[8], fold_closed[8];
     int dirty, quit_arm;
     char *saved; size_t saved_len;
     DWORD last_edit_tick;
     int opt_autosave;
+    int opt_autoclose;              /* ( [ { " ' ` get their closing partner (default on) */
     int diag_pending, recovery_pending, view_detached;
+    int ex_detached; size_t ex_seen_sel;   /* explorer scrolled by the wheel: selection stays put */
     char *clip; size_t cliplen;
     char status[160];
     char path[1024];
@@ -124,7 +158,17 @@ typedef struct {
     char shdraft[1024];
     size_t sh_promptw;       /* display width of the shell prompt (for cursor) */
     int sh_quit;             /* shell asked to quit (exit/quit command) */
-    char logs[ED_LOGMAX][240]; int logn;
+    char (*logs)[240]; int logn, log_head;   /* ring: line i is logs[(log_head+i)%ED_LOGMAX] */
+    /* Background command (terminal line or F5 run): output streams into the log while
+       the editor keeps working; Ctrl+C in the terminal or Shift+F5 stops it */
+    int job_on, job_kind, job_lines, job_stop_n;   /* kind: 0 shell, 1 run current file */
+    DWORD job_t0;
+    char job_part[600]; size_t job_partn;
+#if defined(_WIN32)
+    HANDLE job_proc, job_out, job_obj;
+#else
+    int job_pid, job_fd;
+#endif
     char lastlog[160];      /* last status already copied into logs */
     int log_expand, log_scroll; /* 1 = 3-row log view, scroll offset into history */
     int last_expand;      /* layout key of the last painted frame */
@@ -157,6 +201,7 @@ typedef struct {
     int find_on;             /* matches highlighted */
     int find_bar;            /* bar visible and owns the caret */
     char find_buf[128]; size_t find_len, find_cur;
+    int find_case, find_word, find_regex;   /* Alt+C / Alt+W / Alt+R in the find bar */
     int find_n, find_idx;    /* total matches, 1-based current match */
     int find_cx, find_cy;    /* caret cell (1-based) */
     int pf_on, pf_n, pf_total, pf_trunc, pf_sel, pf_top, pf_scanned;
@@ -172,12 +217,16 @@ typedef struct {
     int fnd_replace_armed, fnd_replace_valid;
     int diag_n, diag_sel;
     EdDiag diag[ED_DIAG_MAX];
-    int tab_n, tab_x0[64], tab_x1[64];
-    char tab_path[64][1024];
+    int tab_n, tab_x0[ED_TABMAX], tab_x1[ED_TABMAX], tab_xc[ED_TABMAX];   /* tab_xc: column of the close "x" */
+    char tab_path[ED_TABMAX][1024];
+    char tab_seq[ED_TABMAX][1024]; int tab_seqn;   /* open order, so tabs keep their place */
+    int tab_first;                          /* first tab shown (wheel scrolls the strip) */
+    char tab_seen[1024];                    /* file that was current at the last draw */
+    char tab_close_arm[1024];               /* unsaved tab whose x was clicked once */
 } Editor;
 
 typedef struct ExItem { char *name; char *full; int isdir; int depth; int expanded; } ExItem;
-#define ED_EX_MAX 2000   /* visible tree cap */
+#define ED_EX_MAX 50000   /* visible tree cap */
 
 #define ED_EXW 28        /* default explorer pane width */
 #define ED_EXW_MIN 14    /* keep the tree readable while dragging */
@@ -208,6 +257,8 @@ static int ed_panel_rows(Editor *e){ return e->show_panel?e->panel_h:0; }
 static int ed_panel_top(int H,Editor *e){ return H-ed_panel_rows(e); }
 
 static void ed_sel_delete(Editor *e);   /* defined with the copy helpers below */
+static int ed_sel_empty(Editor *e);
+static void ed_goto_line(Editor *e,long line);   /* editor/lcode_edit.c */
 static void ed_undo_push(Editor *e,int op);   /* defined with the undo engine below */
 static void ed_refresh_dirty(Editor *e);
 static void ed_note_edit(Editor *e);
@@ -228,7 +279,7 @@ static void ed_line_reserve(EdLine *l,size_t extra){
 static void ed_ins_line(Editor *e,size_t at){
     if(e->n==e->cap){ e->cap=e->cap?e->cap*2:16; e->ln=(EdLine*)lrealloc(e->ln,sizeof(EdLine)*e->cap); }
     memmove(&e->ln[at+1],&e->ln[at],(e->n-at)*sizeof(EdLine));
-    e->ln[at].b=NULL; e->ln[at].len=0; e->ln[at].cap=0;
+    e->ln[at].b=NULL; e->ln[at].len=0; e->ln[at].cap=0; e->ln[at].fold=0;
     e->n++;
 }
 
@@ -241,6 +292,7 @@ static void ed_clamp(Editor *e){
 }
 
 #include "editor/lcode_buffer.c"
+#include "editor/lcode_fold.c"
 #include "language/lcode_syntax.c"
 #include "features/lcode_config.c"
 #include "features/lcode_search.c"
@@ -249,10 +301,6 @@ static void ed_clamp(Editor *e){
 #include "features/lcode_settings.c"
 #include "features/lcode_git.c"
 #include "features/lcode_shell.c"
+#include "editor/lcode_edit.c"
 #include "editor/lcode_input.c"
-#else
-static void lc_code(const char *start){
-    (void)start;
-    printf("lcode needs a Windows console for now.\n");
-}
 #endif

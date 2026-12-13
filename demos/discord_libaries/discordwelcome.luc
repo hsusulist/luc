@@ -4,13 +4,13 @@
 
 import discord("bot")
 
-create token = bot.token("TOKEN_HERE")
+create token = "TOKEN_HERE"
 create log = bot.debug
 create msg = bot.msg
 create user = bot.user
 
 bot:run(token)
-print("Login as " + log.username)
+print("Login as " +# log.username)
 
 while true do
     create uid = user:join()

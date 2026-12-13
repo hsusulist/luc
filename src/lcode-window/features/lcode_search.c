@@ -5,24 +5,154 @@ static int ed_find_ch_eq(unsigned char a,unsigned char b){
     if(b>='A'&&b<='Z') b=(unsigned char)(b+32);
     return a==b;
 }
-static int ed_find_at(const Editor *e,const char *b,size_t L,size_t p){
-    size_t k;
-    if(!e->find_len||p+e->find_len>L) return 0;
-    for(k=0;k<e->find_len;k++)
-        if(!ed_find_ch_eq((unsigned char)b[p+k],(unsigned char)e->find_buf[k])) return 0;
+
+/* ---- tiny regex for the find bar (no regex.h on Windows) --------------------------
+   .  [abc] [a-z] [^...]  \d \w \s \D \W \S  \. (escaped literal)  * + ? (greedy)
+   ^ $ anchors, and | between whole alternatives. Bytes, with '.' and [^...] taking
+   a whole UTF-8 character. */
+static int ed_re_lower(int c){ return (c>='A'&&c<='Z')?c+32:c; }
+static size_t ed_re_utf8len(const char *s,size_t n,size_t i){
+    size_t k=i+1;
+    if((unsigned char)s[i]>=0xC0) while(k<n&&((unsigned char)s[k]&0xC0)==0x80) k++;
+    return k-i;
+}
+static int ed_re_class_esc(char c,unsigned char x){
+    switch(c){
+        case 'd': return x>='0'&&x<='9';
+        case 'D': return !(x>='0'&&x<='9');
+        case 'w': return (x>='a'&&x<='z')||(x>='A'&&x<='Z')||(x>='0'&&x<='9')||x=='_'||x>=0x80;
+        case 'W': return !((x>='a'&&x<='z')||(x>='A'&&x<='Z')||(x>='0'&&x<='9')||x=='_'||x>=0x80);
+        case 's': return x==' '||x=='\t'||x=='\r'||x=='\n'||x=='\f'||x=='\v';
+        case 'S': return !(x==' '||x=='\t'||x=='\r'||x=='\n'||x=='\f'||x=='\v');
+        case 't': return x=='\t';
+    }
+    return -1;   /* not a class: literal escape */
+}
+/* Length of the atom at a (escape, bracket set, or one byte) */
+static size_t ed_re_atom_len(const char *a,const char *end){
+    if(*a=='\\'&&a+1<end) return 2;
+    if(*a=='['){
+        const char *q=a+1;
+        if(q<end&&*q=='^') q++;
+        if(q<end&&*q==']') q++;
+        while(q<end&&*q!=']'){ if(*q=='\\'&&q+1<end) q++; q++; }
+        return q<end?(size_t)(q-a+1):(size_t)(end-a);
+    }
     return 1;
+}
+/* Does the atom match at s[i]? On success *adv = bytes consumed */
+static int ed_re_atom(const char *a,size_t alen,const char *s,size_t n,size_t i,int icase,size_t *adv){
+    unsigned char x;
+    if(i>=n) return 0;
+    x=(unsigned char)s[i]; *adv=1;
+    if(alen==1&&*a=='.'){ *adv=ed_re_utf8len(s,n,i); return 1; }
+    if(*a=='\\'&&alen==2){
+        int r=ed_re_class_esc(a[1],x);
+        if(r>=0) return r;
+        return icase?ed_re_lower(x)==ed_re_lower((unsigned char)a[1]):x==(unsigned char)a[1];
+    }
+    if(*a=='['&&alen>=2){
+        const char *q=a+1, *end=a+alen-1; int neg=0, hit=0;
+        if(*q=='^'){ neg=1; q++; }
+        while(q<end){
+            unsigned char lo, hi; int r;
+            if(*q=='\\'&&q+1<end){
+                r=ed_re_class_esc(q[1],x);
+                if(r>0) hit=1;
+                if(r>=0){ q+=2; continue; }
+                lo=(unsigned char)q[1]; q+=2;
+            } else lo=(unsigned char)*q++;
+            hi=lo;
+            if(q+1<end&&*q=='-'&&q[1]!=']'){ hi=(unsigned char)q[1]; q+=2; }
+            if(x>=lo&&x<=hi) hit=1;
+            if(icase){ int lx=ed_re_lower(x);
+                if(lx>=ed_re_lower(lo)&&lx<=ed_re_lower(hi)) hit=1; }
+        }
+        if(neg&&!hit){ *adv=ed_re_utf8len(s,n,i); return 1; }
+        return neg?0:hit;
+    }
+    return icase?ed_re_lower(x)==ed_re_lower((unsigned char)*a):x==(unsigned char)*a;
+}
+static int ed_re_here(const char *re,const char *end,const char *s,size_t n,size_t i,int icase,size_t *out,int depth){
+    size_t alen, adv;
+    if(depth>2000) return 0;
+    if(re>=end){ *out=i; return 1; }
+    if(*re=='$'&&re+1==end){ if(i==n){ *out=i; return 1; } return 0; }
+    alen=ed_re_atom_len(re,end);
+    if(re+alen<end&&(re[alen]=='*'||re[alen]=='+'||re[alen]=='?')){
+        char q=re[alen]; const char *rest=re+alen+1;
+        size_t pos[256]; int np=0, k;
+        size_t at=i;
+        pos[np++]=at;
+        while(np<256&&(q!='?'||np<2)&&ed_re_atom(re,alen,s,n,at,icase,&adv)){ at+=adv; pos[np++]=at; }
+        for(k=np-1;k>=(q=='+'?1:0);k--)
+            if(ed_re_here(rest,end,s,n,pos[k],icase,out,depth+1)) return 1;
+        return 0;
+    }
+    if(!ed_re_atom(re,alen,s,n,i,icase,&adv)) return 0;
+    return ed_re_here(re+alen,end,s,n,i+adv,icase,out,depth+1);
+}
+/* Try every top-level alternative anchored at s[i]; longest wins */
+static int ed_re_at(const char *re,size_t rlen,const char *s,size_t n,size_t i,int icase,size_t *mlen){
+    const char *p=re, *end=re+rlen, *alt=re; int any=0; size_t best=0;
+    for(;;){
+        if(p>=end||*p=='|'){
+            const char *ae=p, *as=alt; size_t o;
+            int anchor=(as<ae&&*as=='^');
+            if(anchor) as++;
+            if((!anchor||i==0)&&ed_re_here(as,ae,s,n,i,icase,&o,0)){
+                if(!any||o-i>best) best=o-i;
+                any=1;
+            }
+            if(p>=end) break;
+            alt=++p; continue;
+        }
+        if(*p=='\\'&&p+1<end){ p+=2; continue; }
+        if(*p=='['){ p+=ed_re_atom_len(p,end); continue; }
+        p++;
+    }
+    if(any) *mlen=best;
+    return any;
+}
+
+static int ed_find_wordch(unsigned char c){
+    return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c>=0x80;
+}
+/* Match of the find query starting at b[p]; *mlen gets its length (>0) */
+static int ed_find_match(const Editor *e,const char *b,size_t L,size_t p,size_t *mlen){
+    size_t k, m=0;
+    if(!e->find_len||p>L) return 0;
+    if(e->find_regex){
+        if(!ed_re_at(e->find_buf,e->find_len,b,L,p,!e->find_case,&m)||m==0) return 0;
+    } else {
+        if(p+e->find_len>L) return 0;
+        for(k=0;k<e->find_len;k++){
+            unsigned char x=(unsigned char)b[p+k], y=(unsigned char)e->find_buf[k];
+            if(e->find_case?x!=y:!ed_find_ch_eq(x,y)) return 0;
+        }
+        m=e->find_len;
+    }
+    if(e->find_word){
+        if(p>0&&ed_find_wordch((unsigned char)b[p-1])&&ed_find_wordch((unsigned char)b[p])) return 0;
+        if(p+m<L&&ed_find_wordch((unsigned char)b[p+m])&&ed_find_wordch((unsigned char)b[p+m-1])) return 0;
+    }
+    *mlen=m;
+    return 1;
+}
+static int ed_find_at(const Editor *e,const char *b,size_t L,size_t p){
+    size_t m; return ed_find_match(e,b,L,p,&m);
 }
 static int ed_find_collect(Editor *e,size_t *ml,size_t *mc,int cap,int *total){
     size_t li; int n=0;
     *total=0;
     if(!e->find_len) return 0;
     for(li=0;li<e->n;li++){
-        const char *b=e->ln[li].b; size_t L=e->ln[li].len, p=0;
-        while(p+e->find_len<=L){
-            if(ed_find_at(e,b,L,p)){
+        const char *b=e->ln[li].b; size_t L=e->ln[li].len, p=0, m;
+        while(p<L){
+            if(ed_find_match(e,b,L,p,&m)){
                 if(n<cap){ ml[n]=li; mc[n]=p; n++; }
                 (*total)++;
-                p+=e->find_len;
+                p+=m;
             } else p++;
         }
     }
@@ -100,11 +230,11 @@ static void ed_find_hl_begin(Editor *e,size_t li){
     size_t p=0; int n=0,i;
     ed_hl_find_n=0; ed_hl_find_cur=-1; ed_hl_find_on=0; ed_hl_findbg=0;
     if(!e->find_on||!e->find_len||li>=e->n) return;
-    { const char *b=e->ln[li].b; size_t L=e->ln[li].len;
-      while(p+e->find_len<=L){
-          if(ed_find_at(e,b,L,p)){
-              if(n<ED_HL_FINDMAX){ ed_hl_find_s[n]=p; ed_hl_find_e[n]=p+e->find_len; n++; }
-              p+=e->find_len;
+    { const char *b=e->ln[li].b; size_t L=e->ln[li].len, m;
+      while(p<L){
+          if(ed_find_match(e,b,L,p,&m)){
+              if(n<ED_HL_FINDMAX){ ed_hl_find_s[n]=p; ed_hl_find_e[n]=p+m; n++; }
+              p+=m;
           } else p++;
       } }
     ed_hl_find_n=n;
@@ -120,6 +250,14 @@ static int ed_find_key(Editor *e,WORD vk,WCHAR ch,DWORD ctl){
     if(ed_bind_match(e,KB_FIND,vk,ctl)){ ed_find_close(e); return 0; }
     if(ch==27||(ch==0&&vk==VK_ESCAPE)){ ed_find_close(e); return 0; }
     if(ch==13||(ch==0&&vk==VK_RETURN)){ ed_find_jump(e,shift?-1:1); return 0; }
+    if(alt&&!ctrl&&(vk=='C'||vk=='W'||vk=='R'||ch=='c'||ch=='w'||ch=='r')){
+        int k=(vk=='C'||ch=='c')?0:(vk=='W'||ch=='w')?1:2;
+        if(k==0) e->find_case=!e->find_case;
+        else if(k==1) e->find_word=!e->find_word;
+        else e->find_regex=!e->find_regex;
+        ed_find_refresh(e);
+        return 0;
+    }
     if(ch==0){
         if(vk==VK_F3){ ed_find_jump(e,shift?-1:1); return 0; }
         if(vk==VK_UP){ ed_find_jump(e,-1); return 0; }
@@ -194,7 +332,7 @@ static void ed_find_geom(Editor *e,int W,int H,int *x0,int *y0,int *w,int *h){
 static void ed_find_draw(Editor *e,int W,int H){
     int x0,y0,bw,bh,prefix=6,qw,caretw=0,startw=0,drawn=0,col=0,i;
     size_t k,first=0;
-    char cnt[48]; const char *hint="Enter next  Esc";
+    char cnt[48]; const char *hint="Alt+C/W/R";
     if(!e->find_bar) return;
     ed_find_geom(e,W,H,&x0,&y0,&bw,&bh);
     qw=bw-prefix;
@@ -223,6 +361,15 @@ static void ed_find_draw(Editor *e,int W,int H){
     else snprintf(cnt,sizeof cnt," %d found",e->find_n);
     printf("\x1b[%d;%dH%s%s",y0+2,x0+1,EC_X[XI_MODF],EC_X[XI_MDIM]);
     fputs(cnt,stdout);
+    { /* option chips: lit when on */
+      const char *nm[3]={"Aa","W",".*"}; int on[3], j, used=(int)strlen(cnt);
+      on[0]=e->find_case; on[1]=e->find_word; on[2]=e->find_regex;
+      for(j=0;j<3;j++){
+          printf(" %s%s%s",on[j]?EC_X[XI_ACC]:"",on[j]?"":EC_X[XI_MDIM],nm[j]);
+          printf("%s%s",EC_X[XI_MODF],EC_X[XI_MDIM]);
+          used+=1+(int)strlen(nm[j]);
+      }
+      snprintf(cnt,sizeof cnt,"%*s",used<(int)sizeof cnt-1?used:(int)sizeof cnt-1,""); }
     { int lw=(int)strlen(cnt), hw=(int)strlen(hint), pad=bw-lw-hw;
       if(pad>=2){ for(i=0;i<pad;i++) fputc(' ',stdout); printf("%s%s",EC_X[XI_MDIM],hint); }
       else for(i=lw;i<bw;i++) fputc(' ',stdout); }
@@ -320,17 +467,17 @@ static void ed_pfind_scan_dir(Editor *e,const char *dir,const char *rel,int dept
     HANDLE h;
     if(depth>24||e->pf_n>=ED_PFIND_MAX){ if(e->pf_n>=ED_PFIND_MAX) e->pf_trunc=1; return; }
     if(strlen(dir)+3>=sizeof pat) return;
-    snprintf(pat,sizeof pat,"%s\\*",dir);
+    snprintf(pat,sizeof pat,"%s" ED_S "*",dir);
     h=FindFirstFileA(pat,&fd);
     if(h==INVALID_HANDLE_VALUE) return;
     do{
         DWORD attr=fd.dwFileAttributes;
         if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
         if(attr&FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if(rel[0]) snprintf(childrel,sizeof childrel,"%s\\%s",rel,fd.cFileName);
+        if(rel[0]) snprintf(childrel,sizeof childrel,"%s" ED_S "%s",rel,fd.cFileName);
         else snprintf(childrel,sizeof childrel,"%s",fd.cFileName);
         if(strlen(dir)+strlen(fd.cFileName)+2>=sizeof child) continue;
-        snprintf(child,sizeof child,"%s\\%s",dir,fd.cFileName);
+        snprintf(child,sizeof child,"%s" ED_S "%s",dir,fd.cFileName);
         if(attr&FILE_ATTRIBUTE_DIRECTORY){
             if(ed_pfind_skip_dir(fd.cFileName)) continue;
             ed_pfind_scan_dir(e,child,childrel,depth+1);
@@ -371,7 +518,7 @@ static void ed_pfind_accept(Editor *e){
     EdPFind *r; char full[1300]; int rows;
     if(!e->pf_n||e->pf_sel<0||e->pf_sel>=e->pf_n) return;
     r=&e->pf_res[e->pf_sel];
-    snprintf(full,sizeof full,"%s\\%s",e->exdir[0]?e->exdir:".",r->file);
+    snprintf(full,sizeof full,"%s" ED_S "%s",e->exdir[0]?e->exdir:".",r->file);
     ed_open_path(e,full);
     e->cy=r->line>0?(size_t)(r->line-1):0;
     ed_clamp(e);
@@ -509,11 +656,9 @@ static void ed_pfind_draw(Editor *e,int W,int H){
         snprintf(cnt,sizeof cnt,"%d%s matches / %d files",e->pf_total,e->pf_trunc?"+":"",e->pf_scanned);
     else snprintf(cnt,sizeof cnt,"type to search");
     /* top border */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x8c",y0+1,x0+1,EC_X[XI_MODB],TH_TDIM);
-    for(k=0;k<inner;k++) fputs("\xe2\x94\x80",stdout);
-    printf("\xe2\x94\x90\x1b[0m");
+    /* no outer frame line (LCode modals are borderless) */
     /* title */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",y0+2,x0+1,EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s",y0+2,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM);
     printf("%s%s",EC_X[XI_PAN],EC_X[XI_MFG]);
     { const char *title=" PROJECT SEARCH ";
       const char *hint="Up/Down select  Enter open  Esc close";
@@ -522,9 +667,9 @@ static void ed_pfind_draw(Editor *e,int W,int H){
       for(i=tl;i<inner;i++)
           fputc(inner>tl+hl+1&&i>=hintstart?hint[i-hintstart]:' ',stdout);
     }
-    printf("%s%s\xe2\x94\x82\x1b[0m",EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[0m");
     /* column header */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",y0+3,x0+1,EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s",y0+3,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM);
     printf("%s%s",EC_X[XI_MOD],EC_X[XI_MDIM]);
     printf(" TEXT");
     for(i=5;i<tw;i++) fputc(' ',stdout);
@@ -535,19 +680,18 @@ static void ed_pfind_draw(Editor *e,int W,int H){
     printf("FILE");
     for(i=4;i<fw;i++) fputc(' ',stdout);
     printf("\x1b[0m");
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",y0+3,x0+bw,EC_X[XI_MODB],TH_TDIM);
     /* separator */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",y0+4,x0+1,EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s",y0+4,x0+1,EC_X[XI_MODF],EC_X[XI_MOD],TH_TDIM);
     for(k=0;k<inner;k++) fputs("\xe2\x94\x80",stdout);
-    printf("%s%s\xe2\x94\x82\x1b[0m",EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[0m");
     /* results */
     for(r=0;r<rows;r++){
         int idx=e->pf_top+r;
         int yy=y0+5+r,used=0;
-        printf("\x1b[%d;%dH",yy,x0+1);
+        printf("\x1b[%d;%dH%s ",yy,x0+1,EC_X[XI_MODF]);
         if(idx==e->pf_sel&&idx<e->pf_n) fputs(EC_X[XI_ACC],stdout);
         else printf("%s%s",EC_X[XI_MOD],EC_X[XI_MFG]);
-        printf("\xe2\x94\x82");
+
         if(idx<e->pf_n){
             EdPFind *p=&e->pf_res[idx];
             int tw2=ed_pfind_put_hl(p->text,e->pf_buf,tw);
@@ -565,11 +709,10 @@ static void ed_pfind_draw(Editor *e,int W,int H){
         }
         for(i=used;i<inner;i++) fputc(' ',stdout);
         printf("\x1b[0m");
-        printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",yy,x0+bw,EC_X[XI_MODB],TH_TDIM);
     }
     /* input bar under results */
     barrow=y0+5+rows;
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",barrow,x0+1,EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s",barrow,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM);
     printf("%s%s",EC_X[XI_POP],EC_X[XI_MFG]);
     printf(" text> ");
     qx=x0+9;
@@ -595,11 +738,9 @@ static void ed_pfind_draw(Editor *e,int W,int H){
     for(;drawn<qwidth;drawn++) fputc(' ',stdout);
     printf("\x1b[%d;%dH%s%s",barrow,qx+qwidth+1,EC_X[XI_MOD],EC_X[XI_MDIM]);
     fwrite(cnt,1,(size_t)statusw,stdout);
-    printf("%s%s\xe2\x94\x82\x1b[0m",EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[0m");
     /* bottom border */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x94",y0+6+rows,x0+1,EC_X[XI_MODB],TH_TDIM);
-    for(k=0;k<inner;k++) fputs("\xe2\x94\x80",stdout);
-    printf("\xe2\x94\x98\x1b[0m");
+    /* no outer frame line (LCode modals are borderless) */
     printf("\x1b[%d;%dH\x1b[?25h",barrow,qx+(caretw-startw));
 }
 
@@ -687,17 +828,17 @@ static void ed_fnd_scan_dir(Editor *e,const char *dir,const char *rel,int depth)
     if(depth>24) return;
     if(e->fnd_scanned>20000) return;
     if(strlen(dir)+3>=sizeof pat) return;
-    snprintf(pat,sizeof pat,"%s\\*",dir);
+    snprintf(pat,sizeof pat,"%s" ED_S "*",dir);
     h=FindFirstFileA(pat,&fd);
     if(h==INVALID_HANDLE_VALUE) return;
     do{
         DWORD attr=fd.dwFileAttributes;
         if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
         if(attr&FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if(rel[0]) snprintf(childrel,sizeof childrel,"%s\\%s",rel,fd.cFileName);
+        if(rel[0]) snprintf(childrel,sizeof childrel,"%s" ED_S "%s",rel,fd.cFileName);
         else snprintf(childrel,sizeof childrel,"%s",fd.cFileName);
         if(strlen(dir)+strlen(fd.cFileName)+2>=sizeof child) continue;
-        snprintf(child,sizeof child,"%s\\%s",dir,fd.cFileName);
+        snprintf(child,sizeof child,"%s" ED_S "%s",dir,fd.cFileName);
         if(attr&FILE_ATTRIBUTE_DIRECTORY){
             if(ed_pfind_skip_dir(fd.cFileName)) continue;
             ed_fnd_scan_dir(e,child,childrel,depth+1);
@@ -717,17 +858,17 @@ static void ed_fnd_scan_names(Editor *e,const char *dir,const char *rel,int dept
     if(depth>24) return;
     if(e->fnd_scanned>20000) return;
     if(strlen(dir)+3>=sizeof pat) return;
-    snprintf(pat,sizeof pat,"%s\\*",dir);
+    snprintf(pat,sizeof pat,"%s" ED_S "*",dir);
     h=FindFirstFileA(pat,&fd);
     if(h==INVALID_HANDLE_VALUE) return;
     do{
         DWORD attr=fd.dwFileAttributes;
         if(!strcmp(fd.cFileName,".")||!strcmp(fd.cFileName,"..")) continue;
         if(attr&FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if(rel[0]) snprintf(childrel,sizeof childrel,"%s\\%s",rel,fd.cFileName);
+        if(rel[0]) snprintf(childrel,sizeof childrel,"%s" ED_S "%s",rel,fd.cFileName);
         else snprintf(childrel,sizeof childrel,"%s",fd.cFileName);
         if(strlen(dir)+strlen(fd.cFileName)+2>=sizeof child) continue;
-        snprintf(child,sizeof child,"%s\\%s",dir,fd.cFileName);
+        snprintf(child,sizeof child,"%s" ED_S "%s",dir,fd.cFileName);
         if(attr&FILE_ATTRIBUTE_DIRECTORY){
             if(ed_pfind_skip_dir(fd.cFileName)) continue;
             ed_fnd_scan_names(e,child,childrel,depth+1);
@@ -833,6 +974,7 @@ static size_t ed_replace_lines(EdLine *ln,size_t n,const char *q,size_t qn,const
 }
 static void ed_sanitize(char *d,size_t cap,const char *s);
 static void ed_log(Editor *e,const char *fmt,...);
+#if defined(_WIN32)
 static int ed_git_quote(char *dst,size_t cap,const char *src){
     size_t i,w=0,slashes=0,j;
     if(cap<3) return 0;
@@ -855,6 +997,21 @@ static int ed_git_quote(char *dst,size_t cap,const char *src){
     dst[w++]='"'; dst[w]=0;
     return 1;
 }
+#else
+static int ed_git_quote(char *dst,size_t cap,const char *src){
+    /* POSIX sh quoting: 'text', with ' written as '\'' */
+    size_t i,w=0;
+    if(cap<3) return 0;
+    dst[w++]='\'';
+    for(i=0;src[i];i++){
+        if(src[i]=='\''){ if(w+5>=cap) return 0; memcpy(dst+w,"'\\''",4); w+=4; }
+        else { if(w+2>=cap) return 0; dst[w++]=src[i]; }
+    }
+    if(w+2>cap) return 0;
+    dst[w++]='\''; dst[w]=0;
+    return 1;
+}
+#endif
 static void ed_git_run(Editor *e,const char *action,const char *message){
     char cmd[4096], quoted[2048], patharg[2300], chunk[512], line[512], cwd[1024],fullpath[1024];
     SECURITY_ATTRIBUTES sa; STARTUPINFOA si; PROCESS_INFORMATION pi;
@@ -923,7 +1080,7 @@ static void ed_replace_apply(Editor *e){
     if(e->path[0]&&!e->is_binary){
         ed_undo_push(e,0);
         size_t n=ed_replace_lines(e->ln,e->n,e->fnd_q,e->fnd_len,e->fnd_repl,strlen(e->fnd_repl),&fail);
-        if(n){ e->dirty=1; ed_note_edit(e); e->diag_pending=1; e->recovery_pending=1; changed+=n; files++; }
+        if(n){ e->dirty=1; ed_hl_reset(e); ed_note_edit(e); e->diag_pending=1; e->recovery_pending=1; changed+=n; files++; }
     }
     for(i=0;i<e->nstash;i++) if(!e->stash[i].is_binary){
         size_t n=ed_replace_lines(e->stash[i].ln,e->stash[i].n,e->fnd_q,e->fnd_len,e->fnd_repl,strlen(e->fnd_repl),&fail);
@@ -1126,11 +1283,9 @@ static void ed_fnd_draw(Editor *e,int W,int H){
     if(e->fnd_sel<0) e->fnd_sel=0;
     ed_fnd_scroll(e,rows);
     /* top border */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x8c",y0+1,x0+1,EC_X[XI_MODB],TH_TDIM);
-    for(k=0;k<inner;k++) fputs("\xe2\x94\x80",stdout);
-    printf("\xe2\x94\x90\x1b[0m");
+    /* no outer frame line (LCode modals are borderless) */
     /* title and keyboard guidance */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",y0+2,x0+1,EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s",y0+2,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM);
     printf("%s%s",EC_X[XI_PAN],EC_X[XI_MFG]);
     { char titlebuf[300];
       const char *title;
@@ -1145,9 +1300,9 @@ static void ed_fnd_draw(Editor *e,int W,int H){
       for(i=tl;i<inner;i++)
           fputc(inner>tl+hl+1&&i>=hintstart?hint[i-hintstart]:' ',stdout);
     }
-    printf("%s%s\xe2\x94\x82\x1b[0m",EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[0m");
     /* column header */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",y0+3,x0+1,EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s",y0+3,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM);
     printf("%s%s",EC_X[XI_MOD],EC_X[XI_MDIM]);
     printf(" FOLDER");
     for(i=7;i<folderw;i++) fputc(' ',stdout);
@@ -1155,19 +1310,18 @@ static void ed_fnd_draw(Editor *e,int W,int H){
     printf("FILE");
     for(i=4;i<filew;i++) fputc(' ',stdout);
     printf("\x1b[0m");
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",y0+3,x0+bw,EC_X[XI_MODB],TH_TDIM);
     /* separator */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x82",y0+4,x0+1,EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[%d;%dH%s %s%s",y0+4,x0+1,EC_X[XI_MODF],EC_X[XI_MOD],TH_TDIM);
     for(k=0;k<inner;k++) fputs("\xe2\x94\x80",stdout);
-    printf("%s%s\xe2\x94\x82\x1b[0m",EC_X[XI_MODB],TH_TDIM);
+    printf("\x1b[0m");
     /* results */
     for(r=0;r<rows;r++){
         int idx=e->fnd_top+r;
         int yy=y0+5+r, used=0;
-        printf("\x1b[%d;%dH",yy,x0+1);
+        printf("\x1b[%d;%dH%s ",yy,x0+1,EC_X[XI_MODF]);
         if(idx==e->fnd_sel&&idx<e->fnd_n) fputs(EC_X[XI_ACC],stdout);
         else printf("%s%s",EC_X[XI_MOD],EC_X[XI_MFG]);
-        printf("\xe2\x94\x82");
+
         if(idx<e->fnd_n){
             EdFnd *p=&e->fnd_res[idx];
             char folder[300], fname[160];
@@ -1196,13 +1350,12 @@ static void ed_fnd_draw(Editor *e,int W,int H){
         }
         for(i=used;i<inner;i++) fputc(' ',stdout);
         printf("\x1b[0m");
-        printf("\x1b[%d;%dH%s%s\xe2\x94\x82\x1b[0m",yy,x0+bw,EC_X[XI_MODB],TH_TDIM);
     }
     /* input bar at bottom */
     {
         int row=y0+5+rows, cl;
         size_t first=0;
-        printf("\x1b[%d;%dH%s%s\xe2\x94\x82",row,x0+1,EC_X[XI_MODB],TH_TDIM);
+        printf("\x1b[%d;%dH%s %s%s",row,x0+1,EC_X[XI_MODF],EC_X[XI_MODB],TH_TDIM);
         printf("%s%s",EC_X[XI_POP],EC_X[XI_MFG]);
         printf(" %s> ",label);
         qx=x0+5+(int)strlen(label); /* first query cell */
@@ -1237,12 +1390,10 @@ static void ed_fnd_draw(Editor *e,int W,int H){
             cl=(int)strlen(cnt);
             printf("\x1b[%d;%dH%s%s%s",row,x0+1+inner-cl,EC_X[XI_MOD],EC_X[XI_MDIM],cnt);
         }
-        printf("%s%s\xe2\x94\x82\x1b[0m",EC_X[XI_MODB],TH_TDIM);
+        printf("\x1b[0m");
     }
     /* bottom border */
-    printf("\x1b[%d;%dH%s%s\xe2\x94\x94",y0+6+rows,x0+1,EC_X[XI_MODB],TH_TDIM);
-    for(k=0;k<inner;k++) fputs("\xe2\x94\x80",stdout);
-    printf("\xe2\x94\x98\x1b[0m");
+    /* no outer frame line (LCode modals are borderless) */
     if(e->fnd_cur_x>0) printf("\x1b[%d;%dH\x1b[?25h",e->fnd_cur_y,e->fnd_cur_x);
 }
 

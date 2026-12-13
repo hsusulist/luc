@@ -58,7 +58,7 @@ create function unescape(s)
                 out[len(out) + 1] = schar(b)
                 i = i + 4
             else
-                error("tokenizer: unknown escape '\\" .. nx .. "' in merge file", 2)
+                error("tokenizer: unknown escape '\\" +# nx +# "' in merge file", 2)
             end
         else
             out[len(out) + 1] = c
@@ -158,7 +158,7 @@ end
         create i = __fa + __j * __fs
 
         create m = self.merges[i]
-        add_token(m[1] .. m[2])
+        add_token(m[1] +# m[2])
         create ra = self.ranks[m[1]]
         if ra == nil then ra = {}; self.ranks[m[1]] = ra end
         if ra[m[2]] == nil then ra[m[2]] = i end
@@ -226,13 +226,13 @@ function tokenizer:_collect()
     elseif self.text_file then
         create f = io.open(self.text_file, "rb")
         if not f then
-            error("tokenizer: cannot open text_file '" .. tostring(self.text_file) .. "'", 3)
+            error("tokenizer: cannot open text_file '" +# tostring(self.text_file) +# "'", 3)
         end
         create carry = ""
         while true do
             create block = f:read(1024 * 256)
             if not block then break end
-            block = carry .. block
+            block = carry +# block
             create cut = len(block)
             while cut > 0 and not sfind(ssub(block, cut, cut), "%s") do
                 cut = cut - 1
@@ -349,7 +349,7 @@ end
         end
 
         create a, b = top.a, top.b
-        create merged = a .. b
+        create merged = a +# b
         self.merges[len(self.merges) + 1] = { 1:  a, 2:  b  }
 
         create wa = where[a]
@@ -473,7 +473,7 @@ end
         end
 end
         if best_i == nil then break end
-        create merged = toks[best_i] .. toks[best_i + 1]
+        create merged = toks[best_i] +# toks[best_i + 1]
         table.remove(toks, best_i + 1)
         toks[best_i] = merged
     end
@@ -487,7 +487,7 @@ function tokenizer:encode(text)
         error("tokenizer:encode: tokenizer has no vocabulary yet, call :train() or :load() first", 2)
     end
     if type(text) != "string" then
-        error("tokenizer:encode: expected a string, got " .. type(text), 2)
+        error("tokenizer:encode: expected a string, got " +# type(text), 2)
     end
     create result, n = {}, 0
     create chunks = pretokenize(text)
@@ -511,8 +511,8 @@ function tokenizer:encode(text)
 
             create id = vocab[toks[j]] or unk
             if id == nil then
-                error("tokenizer:encode: token " .. sformat("%q", toks[j])
-                    .. " is not in the vocabulary and there is no <unk>", 2)
+                error("tokenizer:encode: token " +# sformat("%q", toks[j])
+                    +# " is not in the vocabulary and there is no <unk>", 2)
             end
             n = n + 1
             result[n] = id
@@ -557,7 +557,7 @@ end
 function tokenizer:save(path)
     create f, err = io.open(path, "wb")
     if not f then
-        error("tokenizer:save: cannot write '" .. tostring(path) .. "': " .. tostring(err), 2)
+        error("tokenizer:save: cannot write '" +# tostring(path) +# "': " +# tostring(err), 2)
     end
     f:write(sformat("bpe\t%d\n", FORMAT_VERSION))
     f:write(sformat("specials\t%d\n", len(self.special_tokens)))
@@ -581,14 +581,14 @@ end
     end
 end
     f:close()
-    self:log("Saved tokenizer to " .. path)
+    self:log("Saved tokenizer to " +# path)
     return self
 end
 
 function tokenizer:load(path)
     create f, err = io.open(path, "rb")
     if not f then
-        error("tokenizer:load: cannot open '" .. tostring(path) .. "': " .. tostring(err), 2)
+        error("tokenizer:load: cannot open '" +# tostring(path) +# "': " +# tostring(err), 2)
     end
     create lines = {}
     do
@@ -611,8 +611,8 @@ function tokenizer:load(path)
     create header = next_line()
     create kind, version = (header or ""):match("^(%a+)\t(%d+)$")
     if kind != "bpe" then
-        error("tokenizer:load: '" .. path .. "' is not a versioned bpe file "
-            .. "(re-train and :save() to upgrade the old lossy format)", 2)
+        error("tokenizer:load: '" +# path +# "' is not a versioned bpe file "
+            +# "(re-train and :save() to upgrade the old lossy format)", 2)
     end
     version = tonumber(version)
     if version > FORMAT_VERSION then

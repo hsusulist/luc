@@ -5,7 +5,7 @@ create huge = math.huge
 
 create function param_list(params, who)
     if type(params) != "table" or len(params) == 0 then
-        error(who .. ": expected a non-empty list of parameters", 3)
+        error(who +# ": expected a non-empty list of parameters", 3)
     end
     do
     create __fa = (1)
@@ -17,7 +17,7 @@ create function param_list(params, who)
 
         create p = params[i]
         if type(p) != "table" or type(p.data) != "table" or type(p.grad) != "table" then
-            error(who .. ": parameter " .. i .. " has no .data / .grad matrix", 3)
+            error(who +# ": parameter " +# i +# " has no .data / .grad matrix", 3)
         end
     end
 end
@@ -295,7 +295,7 @@ function optim2.create(kind, params, cfg)
     kind = string.lower(kind or "adamw")
     if kind == "sgd" then return optim2.SGD(params, cfg) end
     if kind == "adam" or kind == "adamw" then return optim2.AdamW(params, cfg) end
-    error("optim2.create: unknown optimizer '" .. tostring(kind) .. "'", 2)
+    error("optim2.create: unknown optimizer '" +# tostring(kind) +# "'", 2)
 end
 
 return optim2

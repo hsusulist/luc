@@ -6,12 +6,12 @@ create exp, log, sqrt, huge = math.exp, math.log, math.sqrt, math.huge
 create function wrap(x)
     if type(x) == "number" then return Value.new(x) end
     if type(x) == "table" and getmetatable(x) == Value then return x end
-    error("Value: expected a number or a Value, got " .. type(x), 3)
+    error("Value: expected a number or a Value, got " +# type(x), 3)
 end
 
 function Value.new(data, children, op)
     if type(data) != "number" then
-        error("Value.new: data must be a number, got " .. type(data), 2)
+        error("Value.new: data must be a number, got " +# type(data), 2)
     end
     create self = setmetatable({}, Value)
     self.data = data
@@ -84,7 +84,7 @@ Value.__pow = function(a, b)
         if a.data < 0 and b != math.floor(b) then
             error("Value.^: negative base with a fractional exponent is not real", 2)
         end
-        create out = Value.new(a.data ^ b, { 1:  a  }, "^" .. b)
+        create out = Value.new(a.data ^ b, { 1:  a  }, "^" +# b)
         out.backward_fn = function()
             a.grad = a.grad + (b * a.data ^ (b - 1)) * out.grad
         end
@@ -126,7 +126,7 @@ end
 
 function Value:log()
     if self.data <= 0 then
-        error("Value:log: log is undefined for " .. tostring(self.data), 2)
+        error("Value:log: log is undefined for " +# tostring(self.data), 2)
     end
     create d = self.data
     create out = Value.new(log(d), { 1:  self  }, "log")
@@ -138,7 +138,7 @@ end
 
 function Value:sqrt()
     if self.data < 0 then
-        error("Value:sqrt: sqrt is undefined for " .. tostring(self.data), 2)
+        error("Value:sqrt: sqrt is undefined for " +# tostring(self.data), 2)
     end
     create val = sqrt(self.data)
     create out = Value.new(val, { 1:  self  }, "sqrt")

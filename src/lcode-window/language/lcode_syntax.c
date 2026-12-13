@@ -15,7 +15,8 @@ enum {
     L_NONE=0, L_LUC, L_C, L_PY, L_JS, L_LUA, L_PS, L_SH, L_JSON, L_MD,
     L_JAVA, L_GO, L_RUST, L_CS, L_KOTLIN, L_SWIFT, L_DART, L_SCALA,
     L_PHP, L_CSS, L_HTML, L_SQL, L_RUBY, L_PERL, L_R, L_YAML, L_TOML,
-    L_DOCKER, L_MAKE, L_INI, L_HCL
+    L_DOCKER, L_MAKE, L_INI, L_HCL,
+    L_ZIG, L_NIM, L_ELIXIR, L_HASKELL, L_JULIA, L_BAT, L_ODIN, L_PROTO, L_GRAPHQL
 };
 static int ed_lang(const char *path){
     const char *d=strrchr(path,'.');
@@ -33,6 +34,27 @@ static int ed_lang(const char *path){
     }
     e[k]=0;
     if(!strcmp(e,"luc")) return L_LUC;
+    /* C family: shaders, CUDA, Objective-C, Arduino */
+    if(!strcmp(e,"cu")||!strcmp(e,"cuh")||!strcmp(e,"m")||!strcmp(e,"mm")||!strcmp(e,"ino")||
+       !strcmp(e,"glsl")||!strcmp(e,"vert")||!strcmp(e,"frag")||!strcmp(e,"comp")||
+       !strcmp(e,"hlsl")||!strcmp(e,"metal")||!strcmp(e,"hh")||!strcmp(e,"inl")) return L_C;
+    if(!strcmp(e,"luau")) return L_LUA;                        /* Roblox */
+    if(!strcmp(e,"cjs")||!strcmp(e,"mts")||!strcmp(e,"cts")||!strcmp(e,"jsonc")||
+       !strcmp(e,"json5")) return L_JS;
+    if(!strcmp(e,"groovy")||!strcmp(e,"gradle")) return L_JAVA;
+    if(!strcmp(e,"vue")||!strcmp(e,"svelte")||!strcmp(e,"xaml")||!strcmp(e,"plist")) return L_HTML;
+    if(!strcmp(e,"cmake")) return L_MAKE;
+    if(!strcmp(e,"zig")||!strcmp(e,"zon")) return L_ZIG;
+    if(!strcmp(e,"nim")||!strcmp(e,"nims")||!strcmp(e,"nimble")) return L_NIM;
+    if(!strcmp(e,"ex")||!strcmp(e,"exs")) return L_ELIXIR;
+    if(!strcmp(e,"hs")||!strcmp(e,"lhs")) return L_HASKELL;
+    if(!strcmp(e,"jl")) return L_JULIA;
+    if(!strcmp(e,"bat")||!strcmp(e,"cmd")) return L_BAT;
+    if(!strcmp(e,"odin")) return L_ODIN;
+    if(!strcmp(e,"proto")) return L_PROTO;
+    if(!strcmp(e,"graphql")||!strcmp(e,"gql")) return L_GRAPHQL;
+    if(!strcmp(e,"psm1")||!strcmp(e,"psd1")) return L_PS;
+    if(!strcmp(e,"fish")) return L_SH;
     if(!strcmp(e,"c")||!strcmp(e,"h")||!strcmp(e,"cpp")||!strcmp(e,"hpp")||
        !strcmp(e,"cc")||!strcmp(e,"cxx")) return L_C;
     if(!strcmp(e,"py")) return L_PY;
@@ -69,7 +91,13 @@ static int ed_is_kw_lang(int lang,const char *s,size_t n){
         "auto","break","case","char","const","continue","default","do","double",
         "else","enum","extern","float","for","goto","if","int","long","return",
         "short","signed","sizeof","static","struct","switch","typedef","union",
-        "unsigned","void","volatile","while","NULL","true","false",NULL};
+        "unsigned","void","volatile","while","NULL","true","false",
+        /* C++ / CUDA / shaders */
+        "bool","class","namespace","template","typename","public","private","protected",
+        "virtual","override","new","delete","this","nullptr","using","operator","constexpr",
+        "inline","explicit","friend","try","catch","throw","noexcept","auto","decltype",
+        "__global__","__device__","__host__","__shared__","uniform","in","out","layout",
+        "vec2","vec3","vec4","mat4","float2","float3","float4",NULL};
     static const char *py_kw[]={
         "False","None","True","and","as","assert","break","class","continue",
         "def","elif","else","except","finally","for","from","global","if",
@@ -80,7 +108,11 @@ static int ed_is_kw_lang(int lang,const char *s,size_t n){
         "default","delete","do","else","export","extends","finally","for",
         "function","if","import","in","instanceof","let","new","of","return",
         "super","switch","this","throw","try","typeof","var","void","while",
-        "with","yield","true","false","null","undefined",NULL};
+        "with","yield","true","false","null","undefined",
+        /* TypeScript */
+        "interface","type","enum","implements","namespace","declare","abstract",
+        "private","protected","public","readonly","keyof","as","async","static",
+        "number","string","boolean","any","unknown","never","get","set",NULL};
     static const char *lua_kw[]={
         "and","break","do","else","elseif","end","false","for","function","if",
         "in","local","nil","not","or","repeat","return","then","true","until",
@@ -178,9 +210,66 @@ static int ed_is_kw_lang(int lang,const char *s,size_t n){
         "absolute","auto","block","bold","border","color","display","fixed","flex","grid",
         "hidden","inherit","inline","important","initial","margin","none","padding","relative",
         "static","transparent","unset","visible",NULL};
+    static const char *zig_kw[]={
+        "addrspace","align","allowzero","and","anyframe","anytype","asm","async","await",
+        "break","callconv","catch","comptime","const","continue","defer","else","enum",
+        "errdefer","error","export","extern","fn","for","if","inline","noalias","noinline",
+        "nosuspend","opaque","or","orelse","packed","pub","resume","return","struct",
+        "suspend","switch","test","threadlocal","try","union","unreachable","usingnamespace",
+        "var","volatile","while","true","false","null","undefined","void","bool","u8",
+        "i32","u32","i64","u64","usize","isize","f32","f64","type",NULL};
+    static const char *nim_kw[]={
+        "addr","and","as","asm","bind","block","break","case","cast","concept","const",
+        "continue","converter","defer","discard","distinct","div","do","elif","else","end",
+        "enum","except","export","finally","for","from","func","if","import","in","include",
+        "interface","is","isnot","iterator","let","macro","method","mixin","mod","nil","not",
+        "notin","object","of","or","out","proc","ptr","raise","ref","return","shl","shr",
+        "static","template","try","tuple","type","using","var","when","while","xor","yield",
+        "true","false","echo",NULL};
+    static const char *ex_kw[]={
+        "after","alias","and","case","catch","cond","def","defp","defmodule","defstruct",
+        "defmacro","defprotocol","defimpl","do","else","end","false","fn","for","if","import",
+        "in","nil","not","or","quote","raise","receive","require","rescue","true","try",
+        "unless","unquote","use","when","with",NULL};
+    static const char *hs_kw[]={
+        "case","class","data","default","deriving","do","else","forall","foreign","if",
+        "import","in","infix","infixl","infixr","instance","let","module","newtype","of",
+        "qualified","then","type","where","True","False","Nothing","Just","IO",NULL};
+    static const char *jl_kw[]={
+        "abstract","baremodule","begin","break","catch","const","continue","do","else",
+        "elseif","end","export","false","finally","for","function","global","if","import",
+        "in","let","local","macro","module","mutable","nothing","primitive","quote","return",
+        "struct","true","try","type","using","where","while",NULL};
+    static const char *bat_kw[]={
+        "call","cd","cls","copy","del","dir","echo","else","endlocal","equ","errorlevel",
+        "exist","exit","for","geq","goto","gtr","if","in","leq","lss","md","mkdir","move",
+        "neq","not","off","on","pause","popd","pushd","rem","ren","rmdir","set","setlocal",
+        "shift","start","title","type",NULL};
+    static const char *odin_kw[]={
+        "asm","auto_cast","bit_set","break","case","cast","context","continue","defer",
+        "distinct","do","dynamic","else","enum","fallthrough","for","foreign","if","import",
+        "in","map","matrix","not_in","or_else","or_return","package","proc","return",
+        "struct","switch","transmute","typeid","union","using","when","where","true",
+        "false","nil","int","uint","f32","f64","bool","string","rawptr",NULL};
+    static const char *proto_kw[]={
+        "syntax","package","import","option","message","enum","service","rpc","returns",
+        "repeated","optional","required","oneof","map","reserved","extend","stream",
+        "double","float","int32","int64","uint32","uint64","sint32","sint64","fixed32",
+        "fixed64","bool","string","bytes","true","false",
+        /* GraphQL */
+        "query","mutation","subscription","fragment","on","type","input","interface",
+        "union","scalar","schema","directive","implements","null",NULL};
     const char **t=NULL;
     int i;
     if(lang==L_C) t=c_kw;
+    else if(lang==L_ZIG) t=zig_kw;
+    else if(lang==L_NIM) t=nim_kw;
+    else if(lang==L_ELIXIR) t=ex_kw;
+    else if(lang==L_HASKELL) t=hs_kw;
+    else if(lang==L_JULIA) t=jl_kw;
+    else if(lang==L_BAT) t=bat_kw;
+    else if(lang==L_ODIN) t=odin_kw;
+    else if(lang==L_PROTO||lang==L_GRAPHQL) t=proto_kw;
     else if(lang==L_PY) t=py_kw;
     else if(lang==L_JS) t=js_kw;
     else if(lang==L_LUA) t=lua_kw;
@@ -203,7 +292,7 @@ static int ed_is_kw_lang(int lang,const char *s,size_t n){
     else return 0;
     for(i=0;t[i];i++){ size_t k=0; while(k<n&&t[i][k]){
             unsigned char a=(unsigned char)t[i][k], b=(unsigned char)s[k];
-            if(lang==L_SQL){
+            if(lang==L_SQL||lang==L_BAT){
                 if(a>='A'&&a<='Z') a=(unsigned char)(a+32);
                 if(b>='A'&&b<='Z') b=(unsigned char)(b+32);
             }
@@ -221,15 +310,17 @@ static int ed_is_lead(char *b,size_t k){
 static int ed_is_cstyle_lang(int lang){
     return lang==L_C||lang==L_JS||lang==L_JAVA||lang==L_GO||lang==L_RUST||
         lang==L_CS||lang==L_KOTLIN||lang==L_SWIFT||lang==L_DART||
-        lang==L_SCALA||lang==L_PHP||lang==L_CSS||lang==L_SQL||lang==L_HCL;
+        lang==L_SCALA||lang==L_PHP||lang==L_CSS||lang==L_SQL||lang==L_HCL||
+        lang==L_ZIG||lang==L_ODIN||lang==L_PROTO;
 }
 static int ed_is_hash_lang(int lang){
     return lang==L_PY||lang==L_SH||lang==L_PS||lang==L_RUBY||
         lang==L_PHP||lang==L_PERL||lang==L_R||lang==L_YAML||lang==L_TOML||
-        lang==L_DOCKER||lang==L_MAKE||lang==L_INI||lang==L_HCL;
+        lang==L_DOCKER||lang==L_MAKE||lang==L_INI||lang==L_HCL||
+        lang==L_NIM||lang==L_ELIXIR||lang==L_JULIA||lang==L_GRAPHQL;
 }
 static int ed_is_dash_comment_lang(int lang){
-    return lang==L_LUC||lang==L_LUA||lang==L_SQL;
+    return lang==L_LUC||lang==L_LUA||lang==L_SQL||lang==L_HASKELL;
 }
 static int ed_is_slash_comment_lang(int lang){
     return ed_is_cstyle_lang(lang)&&lang!=L_CSS;
@@ -254,6 +345,15 @@ static int ed_is_kw(const char *s,size_t n){
 static char EC_LINEBG[32]="\x1b[48;2;42;45;46m";   /* Cursor-line bg */
 static char EC_CODEBG[32]="\x1b[48;2;30;30;30m";   /* Code pane bg */
 static char EC_EXBG[32]="\x1b[48;2;17;17;17m";     /* Explorer pane bg */
+static char EC_DIVBG[32]="\x1b[48;2;10;10;10m";    /* explorer/code divider: explorer bg, darker */
+/* Divider color from the explorer bg ("48;2;r;g;b"): 60% as bright (85% on light themes); other forms keep the top strip color */
+static void ed_div_from(const char *ex,const char *top){
+    int r,g,b;
+    if(sscanf(ex,"48;2;%d;%d;%d",&r,&g,&b)==3)
+        { int f=(r+g+b)/3>128? 85 : 60;   /* light themes: a gentler step */
+          snprintf(EC_DIVBG,sizeof EC_DIVBG,"\x1b[48;2;%d;%d;%dm",r*f/100,g*f/100,b*f/100); }
+    else snprintf(EC_DIVBG,sizeof EC_DIVBG,"\x1b[%sm",top);
+}
 static char EC_TOPBG[32]="\x1b[48;2;22;22;22m";    /* Top strip bg */
 static char EC_LOGBG[32]="\x1b[48;2;37;37;37m";    /* Log panel bg */
 static char EC_SELBG[32]="\x1b[48;2;38;79;120m";   /* Text selection bg */
@@ -323,7 +423,7 @@ static char ed_theme_cur[32]="dark";
 static int ed_theme_apply_def(const ThemeDef *t,const char *const *x){
     snprintf(EC_CODEBG,sizeof EC_CODEBG,"\x1b[%sm",t->code);
     snprintf(EC_LINEBG,sizeof EC_LINEBG,"\x1b[%sm",t->line);
-    snprintf(EC_EXBG,sizeof EC_EXBG,"\x1b[%sm",t->ex);
+    snprintf(EC_EXBG,sizeof EC_EXBG,"\x1b[%sm",t->ex); ed_div_from(t->ex,t->top);
     snprintf(EC_TOPBG,sizeof EC_TOPBG,"\x1b[%sm",t->top);
     snprintf(EC_LOGBG,sizeof EC_LOGBG,"\x1b[%sm",t->log);
     snprintf(EC_SELBG,sizeof EC_SELBG,"\x1b[%sm",t->sel);
@@ -774,7 +874,7 @@ static int ed_ex_color(const char *nm,int isdir){
 static int ed_console_has_nerd_font(void){
     HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);
     CONSOLE_FONT_INFOEX fi;
-    const wchar_t *p;
+    const WCHAR *p;
     memset(&fi,0,sizeof fi); fi.cbSize=sizeof fi;
     if(!GetCurrentConsoleFontEx(h,FALSE,&fi)) return 0;
     for(p=fi.FaceName;*p;p++){
