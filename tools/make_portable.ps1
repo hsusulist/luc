@@ -12,6 +12,14 @@ if ($header -notmatch '#define\s+LUC_VERSION\s+"LUC\s+([^"]+)"') {
     throw 'Could not read LUC_VERSION from src\luc.h.'
 }
 $Version = $Matches[1]
+# The release tag form of the version: 0.2.0-beta-2 -> 0.2.0.2, 0.2.0 -> 0.2.0.0, 1.0.0 -> 1.0.0.0.
+# VERSION.txt holds this form so every installer (old ones too) sees it equal to the tag v0.2.0.2.
+$parts = @(0, 0, 0, 0)
+if ($Version -match '^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-\D*(\d+))?') {
+    for ($i = 1; $i -le 4; $i++) { if ($Matches[$i]) { $parts[$i - 1] = [int]$Matches[$i] } }
+}
+$TagVersion = ($parts -join '.')
+Write-Host "Release tag for this build: v$TagVersion"
 $installer = Get-Content -LiteralPath (Join-Path $ProjectDir 'installer\luc-installer.iss') -Raw
 if ($installer -notmatch '(?m)^AppVersion=([^\r\n]+)' -or $Matches[1] -ne $Version) {
     throw 'The installer AppVersion does not match LUC_VERSION in src\luc.h.'
@@ -62,7 +70,7 @@ try {
             throw "$exe does not report the source version LUC $Version."
         }
     }
-    Set-Content -LiteralPath (Join-Path $StageDir 'VERSION.txt') -Value $Version -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $StageDir 'VERSION.txt') -Value $TagVersion -Encoding ASCII
     Copy-RequiredFile (Join-Path $ProjectDir 'README.md') (Join-Path $StageDir 'README.md')
     Copy-RequiredFile (Join-Path $ProjectDir 'LICENCE') (Join-Path $StageDir 'LICENCE')
     Copy-RequiredFile (Join-Path $ProjectDir 'LICENCE') (Join-Path $LCodeStageDir 'LICENCE')
@@ -97,7 +105,7 @@ try {
         Copy-RequiredFile $font (Join-Path $StageDir 'lcode\fonts\FiraCodeNerdFontMono-Regular.ttf')
         Copy-RequiredFile $font (Join-Path $LCodeStageDir 'lcode\fonts\FiraCodeNerdFontMono-Regular.ttf')
     }
-    Set-Content -LiteralPath (Join-Path $LCodeStageDir 'VERSION.txt') -Value $Version -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $LCodeStageDir 'VERSION.txt') -Value $TagVersion -Encoding ASCII
 
     $sourceDir = Join-Path $StageDir 'source\src'
     New-Item -ItemType Directory -Force -Path $sourceDir | Out-Null

@@ -786,7 +786,8 @@ function Get-EdwardsPoint {
     $x = [System.Numerics.BigInteger]::ModPow((Get-ModN ($u * [System.Numerics.BigInteger]::ModPow($v, $script:CurveQ - 2, $script:CurveQ)) $script:CurveQ), ($script:CurveQ + 3) / 8, $script:CurveQ)
     if ((Get-ModN ($x * $x * $v - $u) $script:CurveQ) -ne 0) { $x = Get-ModN ($x * $script:SqrtM1) $script:CurveQ }
     if ((Get-ModN ($x * $x * $v - $u) $script:CurveQ) -ne 0) { throw 'Invalid Ed25519 point.' }
-    if (([int]($x -band 1)) -ne $sign) { $x = $script:CurveQ - $x }
+    $xOdd = if ($x.IsEven) { 0 } else { 1 }
+    if ($xOdd -ne $sign) { $x = $script:CurveQ - $x }
     return @{ X = $x; Y = $y; Z = [System.Numerics.BigInteger]::One; T = (Get-ModN ($x * $y) $script:CurveQ) }
 }
 
@@ -794,8 +795,10 @@ function Add-EdwardsPoint {
     param($A, $B)
     $t1 = Get-ModN (($A.Y - $A.X) * ($B.Y - $B.X)) $script:CurveQ
     $t2 = Get-ModN (($A.Y + $A.X) * ($B.Y + $B.X)) $script:CurveQ
-    $t3 = Get-ModN ($A.T * 2 * $script:CurveD * $B.T) $script:CurveQ
-    $t4 = Get-ModN ($A.Z * 2 * $B.Z) $script:CurveQ
+    # BigInteger math through its own methods: Windows PowerShell's operators mix it up
+    # with int ("Argument types do not match")
+    $t3 = Get-ModN ([System.Numerics.BigInteger]::Multiply([System.Numerics.BigInteger]::Multiply($A.T, $script:Two), [System.Numerics.BigInteger]::Multiply($script:CurveD, $B.T))) $script:CurveQ
+    $t4 = Get-ModN ([System.Numerics.BigInteger]::Multiply([System.Numerics.BigInteger]::Multiply($A.Z, $script:Two), $B.Z)) $script:CurveQ
     $e = $t2 - $t1; $f = $t4 - $t3; $g = $t4 + $t3; $h = $t2 + $t1
     return @{
         X = (Get-ModN ($e * $f) $script:CurveQ)
@@ -809,7 +812,7 @@ function Double-EdwardsPoint {
     param($A)
     $t1 = Get-ModN ($A.X * $A.X) $script:CurveQ
     $t2 = Get-ModN ($A.Y * $A.Y) $script:CurveQ
-    $t3 = Get-ModN (2 * $A.Z * $A.Z) $script:CurveQ
+    $t3 = Get-ModN ([System.Numerics.BigInteger]::Multiply([System.Numerics.BigInteger]::Multiply($A.Z, $A.Z), $script:Two)) $script:CurveQ
     $t4 = Get-ModN (-$t1) $script:CurveQ
     $e = Get-ModN ((($A.X + $A.Y) * ($A.X + $A.Y)) - $t1 - $t2) $script:CurveQ
     $g = $t4 + $t2; $f = $g - $t3; $h = $t4 - $t2
@@ -852,8 +855,8 @@ function Test-Ed25519Signature {
     $q1 = $script:BasePoint
     $q2 = $a
     for ($i = 0; $i -lt 256; $i++) {
-        if ((($s -shr $i) -band 1) -eq 1) { $left = Add-EdwardsPoint $left $q1 }
-        if ((($k -shr $i) -band 1) -eq 1) { $right = Add-EdwardsPoint $right $q2 }
+        if (-not ([System.Numerics.BigInteger]::op_RightShift($s, $i)).IsEven) { $left = Add-EdwardsPoint $left $q1 }
+        if (-not ([System.Numerics.BigInteger]::op_RightShift($k, $i)).IsEven) { $right = Add-EdwardsPoint $right $q2 }
         $q1 = Double-EdwardsPoint $q1
         $q2 = Double-EdwardsPoint $q2
     }
@@ -1110,6 +1113,7 @@ function Write-InstallManifest {
 # Main
 # ---------------------------------------------------------------------------
 
+$script:Two = [System.Numerics.BigInteger]2
 $script:CurveQ = [System.Numerics.BigInteger]::Pow(2, 255) - 19
 $script:OrderL = [System.Numerics.BigInteger]::Parse('7237005577332262213973186563042994240857116359379907606001950938285454250989')
 $script:CurveD = Get-ModN ([System.Numerics.BigInteger](-121665) * ([System.Numerics.BigInteger]::ModPow(121666, $script:CurveQ - 2, $script:CurveQ))) $script:CurveQ
@@ -1220,8 +1224,11 @@ try {
     }
 
     $zip = [IO.Compression.ZipFile]::OpenRead($archiveFile)
+    # The installed version is what the archive says (VERSION.txt, e.g. 0.2.0-beta-2).
+    # The release tag only picks the newest release and may be written differently
+    # (v0.2.0.2 = 0.2.0-beta-2), so the two are never compared.
     $archiveVersion = (Read-ZipVersion $zip).Trim()
-    if (-not $script:Version) { $script:Version = $archiveVersion }
+    $script:Version = $archiveVersion
     Show-Banner
 
     Write-Step 'Verifying SHA-256'
@@ -1250,9 +1257,6 @@ try {
         }
     }
 
-    if ($Source -eq 'github' -and $archiveVersion -ne $script:Version) {
-        throw 'The downloaded archive version does not match its GitHub release tag.'
-    }
     $script:Version = $archiveVersion
     if (-not $Quiet) { Write-Note "$(if ($LCodeOnly) { 'LCode' } else { 'LUC' }) $($script:Version) verified" 'ok' }
 
@@ -1361,9 +1365,13 @@ try {
 
     $roots = @($InstallPath)
     if (($selected -contains 'vscode') -or ($script:ExistingComponents -contains 'vscode')) { $roots += $vsCodeTarget }
-    $lockItems = @($archivePlan.Items) + @($removePaths | ForEach-Object { @{ Destination = $_ } })
+    # built item by item: '+' on a typed List and an array fails in Windows PowerShell
+    # ("Argument types do not match")
+    $lockItems = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $archivePlan.Items) { $lockItems.Add($item) }
+    foreach ($path in $removePaths) { $lockItems.Add(@{ Destination = $path }) }
     Write-Step 'Checking for running programs and locked files'
-    Test-InstallLocks -Items $lockItems -Roots $roots
+    Test-InstallLocks -Items $lockItems.ToArray() -Roots $roots
     Write-StepDone 'No running LUC process blocks the install'
 
     Test-DiskSpace $InstallPath $archivePlan.TotalBytes
@@ -1429,6 +1437,14 @@ try {
 } catch {
     if ($script:InAltScreen) { Exit-AltScreen }
     Write-Note $_.Exception.Message 'err'
+    # where it failed, so a report can be acted on
+    $inv = $_.InvocationInfo
+    if ($inv -and $inv.ScriptLineNumber) {
+        Write-Host ("    at install.ps1 line {0}: {1}" -f $inv.ScriptLineNumber, $inv.Line.Trim()) -ForegroundColor DarkGray
+    }
+    if ($_.Exception.InnerException) {
+        Write-Host ("    cause: " + $_.Exception.InnerException.Message) -ForegroundColor DarkGray
+    }
     if ($env:LUC_INSTALL_DEBUG) { Write-Host $_.ScriptStackTrace }
     exit 1
 } finally {

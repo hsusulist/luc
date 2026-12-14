@@ -20,7 +20,7 @@ function buildLinux(packageDir, name) {
   fs.mkdirSync(outputDir, { recursive: true });
 
   const compiler = process.env.CC || 'cc';
-  const args = ['-O2', '-std=gnu99', '-o', output].concat(files, ['-lm', '-ldl']);
+  const args = ['-O2', '-std=gnu99', '-o', output].concat(files, ['-lm', '-ldl', '-lpthread']);
   const result = spawnSync(compiler, args, { stdio: 'inherit' });
   if (result.error) {
     throw new Error('could not start ' + compiler + ' to build LUC: ' + result.error.message);
